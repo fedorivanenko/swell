@@ -19,10 +19,10 @@ Blood 0.0.22 (pinned in `package.blood`), `wasm-ld` (`brew install lld`) and Nod
 
 ## Two pages
 
-**`index.html`** plays a 30 second loop, recorded from the live sea, from one of three angles. It shows
-30 pictures a second of 300 x 150 characters and uses about 6 to 8% of
+**`index.html`** plays a 30 second loop, recorded from the live sea, from one of five angles. It shows
+30 pictures a second of 300 x 150 characters (200 x 100 for angles 4 and 5) and uses about 3 to 8% of
 one core on an Apple silicon Mac, where the live sea uses about 37%. `?angle=2` opens an angle
-directly. Each angle is a 3 to 4 MB file, loaded when chosen.
+directly. Each angle is a file of up to 4 MB, loaded when chosen.
 
 **`live.html`** simulates the sea as you watch, at 60 pictures a second or at 30 to save power. Drag
 sideways to orbit, up to 50 degrees either way, and up or down to change height. The camera cannot go
@@ -31,6 +31,19 @@ speed and detail (80 to 400 columns). The address updates as you go, so a link r
 `seed=42` gives a different sea and `t` sets how many seconds run before the first frame.
 
 Add `stats` to either address for frame timing.
+
+## On your own site
+
+Copy `swell-loop.js`, `engine.js`, `renderer.js`, `swell.wasm` and one `.tape` file from `web/` into one
+folder, then:
+
+    <script type="module" src="/swell/swell-loop.js"></script>
+    <swell-loop src="/swell/angle-4.tape"></swell-loop>
+
+It is as wide as its container and always 16:9. It starts while the file is still arriving, stops when
+scrolled out of view, and shows only its first picture to people who prefer reduced motion. The
+characters are white on black; to let a dark page show through, use
+`swell-loop { background: transparent; }`.
 
 ## How it works
 

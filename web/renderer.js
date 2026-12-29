@@ -14,12 +14,12 @@ void main() {
   uvec4 cell = texelFetch(cells, p / size.xy, 0);
   ivec2 inside = p % size.xy;
   float ink = texelFetch(atlas, ivec2(int(cell.r) * size.x + inside.x, inside.y), 0).r;
-  // Neutral greys on black: density carries most of the tone, ink strength the rest.
-  color = vec4(vec3(ink * (0.30 + 0.70 * float(cell.g) / 255.0)), 1.0);
+  // White, more or less see-through, so any dark page shows behind: density carries most of the tone, ink strength the rest.
+  color = vec4(ink * (0.30 + 0.70 * float(cell.g) / 255.0));
 }`;
 
 export function createRenderer(canvas, ramp) {
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
+  const gl = canvas.getContext('webgl2', { antialias: false });
   if (!gl) throw new Error('This page needs WebGL2.');
   const program = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {

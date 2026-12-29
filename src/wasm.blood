@@ -178,3 +178,7 @@ pub fn tape_open(mut t: swell.tape.Tape, data: [u8]) -> u32 { swell.tape.open(mu
 /// Unpacks the next frame into the tape's cells and returns its number. Wraps at the end.
 @export("swell_tape_play")
 pub fn tape_play(mut t: swell.tape.Tape, data: [u8]) -> u32 { swell.tape.play(mut t, data) }
+
+/// Bytes of the loop read so far, so a page can play it while the rest is still arriving.
+@export("swell_tape_at")
+pub fn tape_at(t: swell.tape.Tape) -> u32 { t.at }

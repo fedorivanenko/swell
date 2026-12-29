@@ -1,14 +1,16 @@
-// Records web/angle-1.tape to web/angle-3.tape: a 30 second loop of the live sea from each angle.
+// Records web/angle-1.tape to web/angle-5.tape: a 30 second loop of the live sea from each angle.
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 
-const FPS = 30, SECONDS = 30, FADE = 2, COLS = 300, ROWS = 150, FOV = 9.2, DEG = Math.PI / 180;
+const FPS = 30, SECONDS = 30, FADE = 2, FOV = 9.2, DEG = Math.PI / 180;
 // `start` is the second of the live sea (seed 7) where that angle's loop joins most smoothly.
 const ANGLES = {
-  1: { orbit: -21.63, height: 41.14, start: 206 },
-  2: { orbit: -0.68, height: 39.13, start: 202.5 },
-  3: { orbit: 8.76, height: 46.42, start: 98 },
+  1: { cols: 300, orbit: -21.63, height: 41.14, start: 206 },
+  2: { cols: 300, orbit: -0.68, height: 39.13, start: 202.5 },
+  3: { cols: 300, orbit: 8.76, height: 46.42, start: 98 },
+  4: { cols: 200, orbit: 9.85, height: 42.06, start: 203.5 },
+  5: { cols: 200, orbit: 0, height: 40, start: 203.5 },
 };
 
 if (isMainThread) {
@@ -17,7 +19,7 @@ if (isMainThread) {
   })));
   console.log(lines.join('\n'));
 } else {
-  const { orbit, height, start } = ANGLES[workerData];
+  const { cols: COLS, orbit, height, start } = ANGLES[workerData], ROWS = COLS / 2;
   const e = (await WebAssembly.instantiate(fs.readFileSync(new URL('../web/swell.wasm', import.meta.url)), {})).instance.exports;
   e.__wasm_call_ctors?.();
   const allocate = (size) => { const at = e.blood_alloc(size, 16) >>> 0; new Uint8Array(e.memory.buffer, at, size).fill(0); return at; };
@@ -47,7 +49,8 @@ if (isMainThread) {
       e.swell_tape_fade(world, SIZE, early, SIZE, (late + 1) / (JOIN + 1));
     }
     const size = e.swell_tape_write(tape, world, SIZE);
-    assert.ok(size > 0 && size <= 131072, `frame ${i} packed to ${size} bytes`);
+    // The player waits for 65536 bytes before unpacking a frame.
+    assert.ok(size > 0 && size < 65536, `frame ${i} packed to ${size} bytes`);
     e.swell_tape_out(tape, out, size);
     parts.push(Buffer.from(bytes(out, size)));
   }

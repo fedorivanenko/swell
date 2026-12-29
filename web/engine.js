@@ -1,6 +1,6 @@
 // Loads the Blood module, and works out how a grid of characters fits the window.
 export async function loadEngine() {
-  const response = await fetch('swell.wasm', { cache: 'no-cache' });
+  const response = await fetch(new URL('swell.wasm', import.meta.url), { cache: 'no-cache' });
   if (!response.ok) throw new Error('swell.wasm is missing. Run "make build".');
   const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
   const engine = instance.exports;
@@ -21,7 +21,7 @@ export async function loadEngine() {
 export const CELL_ASPECT = 8 / 9;
 
 // Whole device pixels per cell keep the characters even.
-export function fitCells(cols, rows, width, height) {
+export function fitCells(cols, rows, width, height, round = Math.floor) {
   const dpr = window.devicePixelRatio || 1;
-  return { cols, rows, dpr, cw: Math.max(1, Math.floor(width / cols)), ch: Math.max(1, Math.floor(height / rows)) };
+  return { cols, rows, dpr, cw: Math.max(1, round(width / cols)), ch: Math.max(1, round(height / rows)) };
 }

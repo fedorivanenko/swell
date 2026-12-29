@@ -108,7 +108,7 @@ const jobs = {
     e.__wasm_call_ctors?.();
     const size = e.swell_tape_size(), tape = e.blood_alloc(size, 16) >>> 0;
     new Uint8Array(e.memory.buffer, tape, size).fill(0);
-    for (const angle of [1, 2, 3]) {
+    for (const angle of [1, 2, 3, 4, 5]) {
       const file = fs.readFileSync(new URL(`../web/angle-${angle}.tape`, import.meta.url));
       const data = e.blood_alloc(file.length, 16) >>> 0;
       new Uint8Array(e.memory.buffer, data, file.length).set(file);
@@ -138,7 +138,7 @@ const jobs = {
       e.blood_free(data, file.length);
       notes.push(`${(file.length / 1e6).toFixed(1)} MB`);
     }
-    return `three loops join and repeat (${notes.join(', ')})`;
+    return `five loops join and repeat (${notes.join(', ')})`;
   },
   // Consecutive frames differ a little, not a lot.
   async motion() {
