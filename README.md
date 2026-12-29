@@ -69,3 +69,7 @@ Add `stats` to either address for frame timing.
 - The sea never repeats by itself. The last two seconds of a loop fade into the two before its start,
   chosen where the waves nearly line up.
 - `tools/bake.mjs` holds the angles. The page finds them by the buttons in `index.html`.
+
+## License
+
+[MIT](LICENSE)
