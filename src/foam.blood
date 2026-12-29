@@ -1,0 +1,125 @@
+/// Persistent surface foam, stored on the water's rest position. The passing waves therefore carry
+/// it up, over and down; only the slow mean drift and surf-zone eddies need advecting.
+namespace swell.foam
+
+pub const NX: u64 = 320
+pub const NZ: u64 = 400
+pub const LEN: u64 = 128000
+pub const X0: f32 = -160.0
+pub const Z0: f32 = -12.0
+pub const DX: f32 = 1.0
+pub const DZ: f32 = 1.65
+/// The field is advanced in this many bands, one a tick.
+pub const BANDS: u64 = 4
+/// Coarse eddy grid: one point every 8 cells.
+pub const EX: u64 = 42
+pub const EZ: u64 = 52
+
+@repr(C)
+pub struct Field {
+    a: [f32; 128000]
+    b: [f32; 128000]
+    label: [f32; 128000]
+    eddy_x: [f32; 2184]
+    eddy_z: [f32; 2184]
+    /// Where the drift brings each cell's foam from: cell below, and the fractions past it.
+    from_: [u32; 128000]
+    fx: [f32; 128000]
+    fz: [f32; 128000]
+    /// Each column's position on the breaking model.
+    column: [f32; 320]
+    /// 0 when `a` holds the finished field, 1 when `b` does.
+    front: u32
+    /// How readily whitewater leaves foam behind; 1 is normal.
+    gain: f32
+}
+
+fn stream(x: f32, z: f32) -> f32 {
+    9.0 * swell.noise.value(x / 17.0 + 31.0, z / 26.0 + 17.0) + 4.0 * swell.noise.value(x / 7.5, z / 11.0 + 50.0)
+}
+
+pub fn reset(mut f: Field, sea: swell.waves.Sea) {
+    f.front = 0u32
+    for i in 0u64..NX { f.column[i] = swell.breaking.column(X0 + i.to_f32() * DX) }
+    for j in 0u64..NZ {
+        let z = Z0 + j.to_f32() * DZ
+        for i in 0u64..NX {
+            let at = j * NX + i
+            f.a[at] = 0.0
+            f.b[at] = 0.0
+            f.label[at] = swell.breaking.label(sea, X0 + i.to_f32() * DX, z)
+        }
+    }
+    // Eddy velocity is the curl of a stream function, so it stirs without piling foam up.
+    for j in 0u64..EZ {
+        let z = Z0 + j.to_f32() * 8.0 * DZ
+        let calm = 1.0 - 0.7 * swell.wide.smoothstep(150.0, 450.0, z)
+        for i in 0u64..EX {
+            let x = X0 + i.to_f32() * 8.0 * DX
+            f.eddy_x[j * EX + i] = calm * (stream(x, z + 1.0) - stream(x, z - 1.0)) * 0.5
+            f.eddy_z[j * EX + i] = calm * (stream(x - 1.0, z) - stream(x + 1.0, z)) * 0.5
+        }
+    }
+    // The currents never change, so neither does the place each cell draws from.
+    let dt = BANDS.to_f32() / 60.0
+    for j in 0u64..NZ {
+        // Mean drift: onshore under breakers near the beach, weak further out.
+        let drift = -0.25 - 0.65 * (1.0 - swell.wide.smoothstep(40.0, 260.0, Z0 + j.to_f32() * DZ))
+        let ev = (j % 8).to_f32() / 8.0
+        for i in 0u64..NX {
+            let at = j * NX + i
+            let e = j / 8 * EX + i / 8
+            let eu = (i % 8).to_f32() / 8.0
+            let vx = swell.breaking.mix4(f.eddy_x[e], f.eddy_x[e + 1], f.eddy_x[e + EX], f.eddy_x[e + EX + 1], eu, ev)
+            let vz = swell.breaking.mix4(f.eddy_z[e], f.eddy_z[e + 1], f.eddy_z[e + EX], f.eddy_z[e + EX + 1], eu, ev) + drift
+            let x = swell.wide.clamp(i.to_f32() - vx * dt / DX, 0.0, 318.99)
+            let z = swell.wide.clamp(j.to_f32() - vz * dt / DZ, 0.0, 398.99)
+            f.from_[at] = z.to_u32() * 320u32 + x.to_u32()
+            f.fx[at] = x - x.to_u32().to_f32()
+            f.fz[at] = z - z.to_u32().to_f32()
+        }
+    }
+}
+
+pub fn advance(mut f: Field, surf: swell.breaking.Surf, tick: u32) {
+    let band = tick.to_u64() % BANDS
+    if f.front == 0u32 { spread(mut f.b, f.a, f.label, f.from_, f.fx, f.fz, f.column, surf, tick, band, f.gain) }
+    else { spread(mut f.a, f.b, f.label, f.from_, f.fx, f.fz, f.column, surf, tick, band, f.gain) }
+    if band == BANDS - 1 { f.front = 1u32 - f.front }
+}
+
+fn spread(mut to: [f32], old: [f32], label: [f32], from_: [u32], fx: [f32], fz: [f32], column: [f32], surf: swell.breaking.Surf, tick: u32, band: u64, gain: f32) {
+    let dt = BANDS.to_f32() / 60.0
+    let rows = NZ / BANDS
+    for j in band * rows..(band + 1) * rows {
+        let z = Z0 + j.to_f32() * DZ
+        let keep = 1.0 - dt / (11.0 - 3.5 * swell.wide.smoothstep(180.0, 420.0, z))
+        for i in 0u64..NX {
+            let at = j * NX + i
+            let p = from_[at].to_u64()
+            let left = swell.breaking.mix4(old[p], old[p + 1], old[p + NX], old[p + NX + 1], fx[at], fz[at]) * keep
+            let r = swell.breaking.sample_at(surf, tick, column[i], label[at]).roller
+            to[at] = swell.wide.min(left + (1.0 - left) * r * 2.2 * gain * dt, 1.0)
+        }
+    }
+}
+
+/// Bilinear read in cell units, clamped to the field.
+@inline
+fn fetch(from_: [f32], fx: f32, fz: f32) -> f32 {
+    let x = swell.wide.clamp(fx, 0.0, 318.99)
+    let z = swell.wide.clamp(fz, 0.0, 398.99)
+    let i = x.to_u32().to_u64()
+    let j = z.to_u32().to_u64()
+    let at = j * NX + i
+    swell.breaking.mix4(from_[at], from_[at + 1], from_[at + NX], from_[at + NX + 1], x - i.to_f32(), z - j.to_f32())
+}
+
+/// Foam density at a rest position; zero inland and far offshore.
+@inline
+pub fn density(f: Field, x: f32, z: f32) -> f32 {
+    let i = (swell.bathymetry.fold(x) - X0) / DX
+    let j = (z - Z0) / DZ
+    if j < 0.0 || j > 398.9 { return 0.0 }
+    if f.front == 0u32 { fetch(f.a, i, j) } else { fetch(f.b, i, j) }
+}

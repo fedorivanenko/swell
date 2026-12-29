@@ -1,0 +1,19 @@
+/// Optical density mapping: light on a dark ground, so denser glyphs are brighter.
+namespace swell.glyphs
+
+/// Sparse to dense. The host builds its atlas from this exact string.
+pub const RAMP: str = " .`-:~=+*cvzsoaeS%#8&@"
+pub const COUNT: u32 = 22
+
+/// Print contrast: open water falls to black, whitewater goes to full white.
+@inline
+pub fn tone(light: f32) -> f32 { swell.wide.smoothstep(0.07, 0.88, light) }
+
+@inline
+pub fn pick(tone: f32) -> u8 {
+    let n = COUNT.to_f32()
+    swell.wide.clamp(tone * n, 0.0, n - 1.0).to_u8()
+}
+
+@inline
+pub fn unit(x: f32) -> u8 { (swell.wide.clamp(x, 0.0, 1.0) * 255.0).to_u8() }

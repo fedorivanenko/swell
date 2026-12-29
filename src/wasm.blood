@@ -1,0 +1,180 @@
+/// WebAssembly exports. The host allocates one zeroed World and passes its pointer to every call.
+namespace swell.wasm
+
+@repr(C)
+pub struct World {
+    /// Four bytes a cell: glyph, tone, foam, palette. First, so its pointer is the World's.
+    cells: [u8; 320000]
+    tick: u32
+    cols: u32
+    rows: u32
+    wind: f32
+    cam: swell.camera.Camera
+    sea: swell.waves.Sea
+    surf: swell.breaking.Surf
+    rig: swell.rig.Rig
+    line: swell.rig.Line
+    foam: swell.foam.Field
+    spray: swell.spray.Spray
+    mesh: swell.raster.Mesh
+    frame: swell.raster.Frame
+}
+
+pub const TICKS_PER_SECOND: u32 = 60
+
+@export("swell_world_size")
+pub fn world_size() -> u32 { std.mem.size_of<World>().to_u32() }
+
+@export("swell_max_cells")
+pub fn max_cells() -> u32 { swell.raster.CELLS.to_u32() }
+
+/// Copies the glyph ramp out and returns its length.
+@export("swell_ramp")
+pub fn ramp(mut out: [u8]) -> u32 {
+    let bytes: [u8] = swell.glyphs.RAMP
+    let n = std.num.min(bytes.len(), out.len())
+    for i in 0u64..n { out[i] = bytes[i] }
+    n.to_u32()
+}
+
+/// Sets the picture. `yaw` orbits the camera, limited to 50 degrees either way. Call after `swell_sea`. Returns 0, or 1 if the grid is empty or too large.
+@export("swell_view")
+pub fn view(mut w: World, cols: u32, rows: u32, aspect: f32, height: f32, back: f32, pitch: f32, fov: f32, yaw: f32) -> u32 {
+    if cols == 0u32 || rows == 0u32 || cols.to_u64() * rows.to_u64() > swell.raster.CELLS { return 1u32 }
+    w.cols = cols
+    w.rows = rows
+    w.cam = swell.camera.new(height, back, pitch, fov, aspect, yaw)
+    swell.raster.lay(mut w.mesh, w.sea, w.cam)
+    0u32
+}
+
+/// Rebuilds the sea and restarts time.
+@export("swell_sea")
+pub fn sea(mut w: World, size: f32, wind: f32, foam: f32, seed: u32) {
+    w.tick = 0u32
+    tune(mut w, wind, foam)
+    swell.waves.configure(mut w.sea, swell.wide.clamp(size, 0.1, 1.6), seed)
+    swell.breaking.reset(mut w.surf, w.sea)
+    swell.rig.reset(mut w.rig)
+    swell.foam.reset(mut w.foam, w.sea)
+    swell.spray.reset(mut w.spray, seed)
+}
+
+/// Changes wind and foam without restarting. 1 is normal for both; out-of-range values are limited.
+@export("swell_tune")
+pub fn tune(mut w: World, wind: f32, foam: f32) {
+    w.wind = swell.wide.clamp(wind, 0.0, 2.0)
+    w.foam.gain = swell.wide.clamp(foam, 0.0, 2.0)
+}
+
+/// Advances the simulation by a fixed 1/60 s, `n` times.
+@export("swell_step")
+pub fn step(mut w: World, n: u32) {
+    for _ in 0u32..n {
+        w.tick = w.tick.wrapping_add(1u32)
+        swell.waves.advance(mut w.sea, w.tick, TICKS_PER_SECOND.to_f64())
+        swell.breaking.advance(mut w.surf, mut w.rig, mut w.spray, w.sea, w.tick, w.wind)
+        swell.foam.advance(mut w.foam, w.surf, w.tick)
+        swell.spray.advance(mut w.spray, w.wind)
+    }
+}
+
+/// Writes [mean height kept, lowest height kept, strongest roller, mean foam, live spray, highest spray,
+/// strips of shore where a lip is in the air].
+@export("swell_stats")
+pub fn stats(w: World, mut out: [f32]) {
+    if out.len() < 7 { return }
+    let sum: f32 = 0.0
+    let least: f32 = 1.0
+    let most: f32 = 0.0
+    for i in 0u64..swell.breaking.LEN {
+        sum += w.surf.height[i]
+        least = swell.wide.min(least, w.surf.height[i])
+        most = swell.wide.max(most, w.surf.roller[i])
+    }
+    let foam: f32 = 0.0
+    for i in 0u64..swell.foam.LEN { foam += w.foam.a[i] }
+    let live: f32 = 0.0
+    let top: f32 = 0.0
+    for i in 0u64..swell.spray.COUNT {
+        if w.spray.life[i] > 0.0 {
+            live += 1.0
+            top = swell.wide.max(top, w.spray.y[i])
+        }
+    }
+    out[0] = sum / swell.breaking.LEN.to_f32()
+    out[1] = least
+    out[2] = most
+    out[3] = foam / swell.foam.LEN.to_f32()
+    out[4] = live
+    out[5] = top
+    let curls: f32 = 0.0
+    for i in 0u64..swell.rig.WAVES * swell.rig.COLS {
+        if w.rig.stage[i] > 2.0 && w.rig.stage[i] < 4.0 { curls += 1.0 }
+    }
+    out[6] = curls
+}
+
+/// Draws the current state into `cells`. Does not change the simulation.
+@export("swell_render")
+pub fn render(mut w: World) {
+    let cols = w.cols.to_u64()
+    let rows = w.rows.to_u64()
+    let time = (w.tick % 216000u32).to_f32() / TICKS_PER_SECOND.to_f32()
+    swell.raster.build(mut w.mesh, w.sea, w.surf, w.tick, time, w.cam, cols.to_f32(), rows.to_f32())
+    swell.raster.curl(mut w.mesh, mut w.line, w.rig, w.sea, w.surf, w.tick, time, w.cam, cols.to_f32(), rows.to_f32())
+    swell.raster.draw(mut w.frame, w.mesh, cols, rows)
+    swell.raster.scatter(mut w.frame, w.spray, w.cam, cols, rows)
+    for y in 0u64..rows {
+        let v = (y.to_f32() + 0.5) / rows.to_f32()
+        let x: u64 = 0
+        while x < cols {
+            let at = y * cols + x
+            let left = x.to_f32() + 0.5
+            let u = std.simd.f32x4.from_array([left, left + 1.0, left + 2.0, left + 3.0]) / std.simd.f32x4.splat(cols.to_f32())
+            let s = swell.raster.shade(w.frame, w.foam, w.cam, at, u, v, time, w.wind)
+            for k in 0u64..std.num.min(cols - x, 4u64) {
+                let o = (at + k) * 4
+                let tone = swell.glyphs.tone(s.light[k])
+                w.cells[o] = swell.glyphs.pick(tone)
+                w.cells[o + 1] = swell.glyphs.unit(tone)
+                w.cells[o + 2] = swell.glyphs.unit(s.foam[k])
+                w.cells[o + 3] = s.palette[k]
+            }
+            x += 4
+        }
+    }
+}
+
+@export("swell_tape_size")
+pub fn tape_size() -> u32 { std.mem.size_of<swell.tape.Tape>().to_u32() }
+
+/// Starts recording a loop. Returns 0, or 1 for a bad size.
+@export("swell_tape_record")
+pub fn tape_record(mut t: swell.tape.Tape, cols: u32, rows: u32, frames: u32) -> u32 { swell.tape.record(mut t, cols, rows, frames) }
+
+/// Fades one picture towards another.
+@export("swell_tape_fade")
+pub fn tape_fade(mut a: [u8], b: [u8], amount: f32) { swell.tape.fade(mut a, b, amount) }
+
+/// Shows the recorder a picture from just before the loop, without recording it.
+@export("swell_tape_settle")
+pub fn tape_settle(mut t: swell.tape.Tape, picture: [u8]) { swell.tape.settle(mut t, picture) }
+
+/// Packs a picture. Returns how many bytes to copy from `swell_tape_out`.
+@export("swell_tape_write")
+pub fn tape_write(mut t: swell.tape.Tape, picture: [u8]) -> u32 { swell.tape.write(mut t, picture) }
+
+/// Copies out the bytes just packed.
+@export("swell_tape_out")
+pub fn tape_out(t: swell.tape.Tape, mut out: [u8]) {
+    for i in 0u64..std.num.min(std.num.min(t.used.to_u64(), out.len()), swell.tape.ROOM) { out[i] = t.out[i] }
+}
+
+/// Opens a recorded loop. Returns 0, or 1 if the data is not one.
+@export("swell_tape_open")
+pub fn tape_open(mut t: swell.tape.Tape, data: [u8]) -> u32 { swell.tape.open(mut t, data) }
+
+/// Unpacks the next frame into the tape's cells and returns its number. Wraps at the end.
+@export("swell_tape_play")
+pub fn tape_play(mut t: swell.tape.Tape, data: [u8]) -> u32 { swell.tape.play(mut t, data) }

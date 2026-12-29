@@ -1,0 +1,65 @@
+/// Quick arithmetic for the hot loops, one number or four at a time.
+///
+/// Same results as the standard library for ordinary numbers. Blood 0.0.22's own `min`, `max` and
+/// `clamp` branch to handle NaN, and its four-wide `abs` and integer conversions work lane by lane.
+namespace swell.wide
+
+@inline(always)
+pub fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+pub fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 { min(max(x, lo), hi) }
+@inline(always)
+pub fn smoothstep(from_: f32, to: f32, x: f32) -> f32 {
+    let t = clamp((x - from_) / (to - from_), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+pub fn abs4(a: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.max(a, std.simd.f32x4.splat(0.0) - a) }
+
+/// Clamps to 0..1.
+@inline(always)
+pub fn unit4(a: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.min(std.simd.f32x4.max(a, std.simd.f32x4.splat(0.0)), std.simd.f32x4.splat(1.0))
+}
+@inline(always)
+pub fn smoothstep4(from_: f32, to: f32, x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = unit4((x - std.simd.f32x4.splat(from_)) / std.simd.f32x4.splat(to - from_))
+    t * t * (std.simd.f32x4.splat(3.0) - std.simd.f32x4.splat(2.0) * t)
+}
+
+/// Adding this rounds to a whole number and leaves it in the low bits. Good for sizes below 4 million.
+const ROUND: f32 = 12582912.0
+const ROUND_BITS: u32 = 1262485504u32
+
+@inline(always)
+pub fn floor(a: simd<f32, 4>) -> simd<f32, 4> {
+    let near = (a + std.simd.f32x4.splat(ROUND)) - std.simd.f32x4.splat(ROUND)
+    std.simd.f32x4.select(near > a, near - std.simd.f32x4.splat(1.0), near)
+}
+
+/// Whole numbers as integers, negatives in two's complement.
+@overflow(wrap)
+@inline(always)
+pub fn whole(a: simd<f32, 4>) -> simd<u32, 4> {
+    let bytes: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(a + std.simd.f32x4.splat(ROUND), mut bytes, 0)
+    std.simd.u32x4.load(bytes, 0) - std.simd.u32x4.splat(ROUND_BITS)
+}
+
+/// Linear blend between two table entries of eight values each; `half` picks values 0..4 or 4..8.
+@inline(always)
+pub fn blend(table: [f32], entry: u64, t: f32, half: u64) -> simd<f32, 4> {
+    let a = std.simd.f32x4.load_slice(table, entry * 8 + half * 4)
+    let b = std.simd.f32x4.load_slice(table, entry * 8 + half * 4 + 8)
+    a + (b - a) * std.simd.f32x4.splat(t)
+}
+
+test "wide floor" {
+    let v = std.simd.f32x4.to_array(floor(std.simd.f32x4.from_array([-1.5, -2.0, 0.3, 7.0])))
+    assert v[0] == -2.0 && v[1] == -2.0 && v[2] == 0.0 && v[3] == 7.0
+    let n = std.simd.u32x4.to_array(whole(std.simd.f32x4.from_array([-2.0, 0.0, 7.0, 30000.0])))
+    assert n[0] == 4294967294u32 && n[1] == 0u32 && n[2] == 7u32 && n[3] == 30000u32
+}

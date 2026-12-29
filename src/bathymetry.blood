@@ -1,0 +1,100 @@
+/// Seabed profile and finite-depth linear wave theory.
+/// World axes: x along the shore, y up, z offshore. The still waterline is z = 0.
+namespace swell.bathymetry
+
+pub const G: f32 = 9.81
+/// Beach rise per metre inland (z < 0).
+pub const BEACH_SLOPE: f32 = 0.08
+/// Depth floor used by the wave tables, so k stays finite at the waterline.
+pub const MIN_DEPTH: f32 = 0.5
+
+@inline
+fn ramp(z: f32, z0: f32, d0: f32, z1: f32, d1: f32) -> f32 {
+    d0 + (d1 - d0) * (z - z0) / (z1 - z0)
+}
+
+/// Still-water depth in metres; negative on the dry beach.
+pub fn depth(z: f32) -> f32 {
+    if z < 0.0 { z * BEACH_SLOPE }
+    else if z < 90.0 { ramp(z, 0.0, 0.0, 90.0, 4.5) }
+    else if z < 220.0 { ramp(z, 90.0, 4.5, 220.0, 10.0) }
+    else if z < 330.0 { ramp(z, 220.0, 10.0, 330.0, 26.0) }
+    else if z < 900.0 { ramp(z, 330.0, 26.0, 900.0, 65.0) }
+    else { swell.wide.min(ramp(z, 900.0, 65.0, 2400.0, 120.0), 120.0) }
+}
+
+/// Solves omega^2 = g k tanh(k h) for k by Newton iteration from Eckart's estimate.
+pub fn wavenumber(omega: f32, h: f32) -> f32 {
+    let k0 = omega * omega / G
+    let k = k0 / std.f32.sqrt(std.f32.tanh(k0 * h))
+    for _ in 0u32..6u32 {
+        let th = std.f32.tanh(k * h)
+        let f = G * k * th - omega * omega
+        let df = G * th + G * k * h * (1.0 - th * th)
+        k = k - f / df
+    }
+    k
+}
+
+/// Group speed: the rate wave energy travels, used for shoaling.
+pub fn group_speed(omega: f32, k: f32, h: f32) -> f32 {
+    let kh2 = 2.0 * k * h
+    let n = if kh2 > 40.0 { 0.5 } else { 0.5 * (1.0 + kh2 / std.f32.sinh(kh2)) }
+    n * omega / k
+}
+
+/// The surf is simulated over this stretch of shore, metres along x.
+pub const SHORE_X0: f32 = -160.0
+pub const SHORE_WIDTH: f32 = 316.0
+
+/// Where an alongshore position falls on the simulated stretch. The coast beyond it repeats as
+/// mirror images, so an orbiting camera never sees an edge.
+@inline
+pub fn fold(x: f32) -> f32 {
+    let s = x - SHORE_X0
+    if s >= 0.0 && s <= SHORE_WIDTH { return x }
+    let turns = s / (2.0 * SHORE_WIDTH)
+    let t = (turns - std.f32.floor(turns)) * 2.0 * SHORE_WIDTH
+    SHORE_X0 + swell.wide.min(t, 2.0 * SHORE_WIDTH - t)
+}
+
+/// Alongshore seabed relief (a canyon head and sandbars) as an approximate refraction map.
+/// Seconds by which wave fronts arrive early or late. Static and smooth, so phase never jumps,
+/// and shared by every component, as a travel-time change should be.
+pub fn delay(along: f32, z: f32) -> f32 {
+    let x = fold(along)
+    let broad = swell.noise.value(x / 75.0 + 3.7, z / 190.0 + 1.2) - 0.5
+    let fine = swell.noise.value(x / 26.0 + 9.1, z / 75.0 + 4.4) - 0.5
+    (2.6 * broad + 0.8 * fine) * swell.wide.smoothstep(-10.0, 60.0, z)
+}
+
+@derive(Copy)
+pub struct Bed { delay: f32, focus: f32 }
+
+/// `delay` and `focus` together, sharing their noise lookups.
+@inline
+pub fn bed(along: f32, z: f32) -> Bed {
+    let x = fold(along)
+    let n = std.simd.f32x4.to_array(swell.noise.exact4(
+        std.simd.f32x4.from_array([x / 75.0 + 3.7, x / 26.0 + 9.1, x / 38.0 + 5.3, 0.0]),
+        std.simd.f32x4.from_array([z / 190.0 + 1.2, z / 75.0 + 4.4, z / 120.0 + 7.9, 0.0])))
+    Bed {
+        delay: (2.6 * (n[0] - 0.5) + 0.8 * (n[1] - 0.5)) * swell.wide.smoothstep(-10.0, 60.0, z),
+        focus: gain(x, z, n[2]),
+    }
+}
+
+/// Wave height gain from focusing: a fixed peak offshore of the canyon, shoulders beside it.
+pub fn focus(along: f32, z: f32) -> f32 {
+    let x = fold(along)
+    gain(x, z, swell.noise.value(x / 38.0 + 5.3, z / 120.0 + 7.9))
+}
+
+@inline
+fn gain(x: f32, z: f32, bars: f32) -> f32 {
+    let q = (x + 12.0) / 62.0
+    let peak = 1.0 / (1.0 + q * q)
+    let outer = swell.wide.smoothstep(180.0, 320.0, z) * (1.0 - swell.wide.smoothstep(700.0, 1100.0, z))
+    let near = 0.66 + 0.44 * bars
+    near + (0.52 + 0.72 * peak + 0.08 * bars - near) * outer
+}

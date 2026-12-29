@@ -1,0 +1,106 @@
+/// Deterministic value noise. Always sampled in world/water coordinates, never screen space.
+namespace swell.noise
+
+@overflow(wrap)
+@inline
+pub fn hash(x: i32, y: i32) -> f32 {
+    let h: u32 = x.to_u32() * 374761393u32 + y.to_u32() * 668265263u32
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h = h ^ (h >> 16u32)
+    (h & 65535u32).to_f32() / 65535.0
+}
+
+/// Smooth value noise in 0..1.
+@inline
+pub fn value(x: f32, y: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let ix = fx.to_i32()
+    let iy = fy.to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+    let a = hash(ix, iy)
+    let b = hash(ix + 1i32, iy)
+    let c = hash(ix, iy + 1i32)
+    let d = hash(ix + 1i32, iy + 1i32)
+    let top = a + (b - a) * ux
+    let low = c + (d - c) * ux
+    top + (low - top) * uy
+}
+
+/// Four independent samples, each exactly equal to `value`.
+@overflow(wrap)
+@inline
+pub fn exact4(x: simd<f32, 4>, y: simd<f32, 4>) -> simd<f32, 4> {
+    let fx = swell.wide.floor(x)
+    let fy = swell.wide.floor(y)
+    let three = std.simd.f32x4.splat(3.0)
+    let two = std.simd.f32x4.splat(2.0)
+    let tx = x - fx
+    let ty = y - fy
+    let sx = tx * tx * (three - two * tx)
+    let sy = ty * ty * (three - two * ty)
+    let px = std.simd.u32x4.splat(374761393u32)
+    let py = std.simd.u32x4.splat(668265263u32)
+    let hx = swell.wide.whole(fx) * px
+    let hy = swell.wide.whole(fy) * py
+    let full = std.simd.f32x4.splat(65535.0)
+    let a = bits4(hx + hy) / full
+    let b = bits4(hx + px + hy) / full
+    let c = bits4(hx + hy + py) / full
+    let d = bits4(hx + px + hy + py) / full
+    let top = a + (b - a) * sx
+    let low = c + (d - c) * sx
+    top + (low - top) * sy
+}
+
+/// A quicker, very slightly rounded `exact4`, for lighting. Inputs must lie within -32768..32767.
+@overflow(wrap)
+@inline(always)
+pub fn value4(x: simd<f32, 4>, y: simd<f32, 4>) -> simd<f32, 4> {
+    let shift = std.simd.f32x4.splat(32768.0)
+    let fx = swell.wide.floor(x + shift) - shift
+    let fy = swell.wide.floor(y + shift) - shift
+    let tx = x - fx
+    let ty = y - fy
+    let three = std.simd.f32x4.splat(3.0)
+    let sx = tx * tx * (three - tx - tx)
+    let sy = ty * ty * (three - ty - ty)
+    let px = std.simd.u32x4.splat(374761393u32)
+    let py = std.simd.u32x4.splat(668265263u32)
+    let hx = swell.wide.whole(fx) * px
+    let hy = swell.wide.whole(fy) * py
+    let a = mix4(hx + hy)
+    let b = mix4(hx + px + hy)
+    let c = mix4(hx + hy + py)
+    let d = mix4(hx + px + hy + py)
+    let top = a + (b - a) * sx
+    let low = c + (d - c) * sx
+    top + (low - top) * sy
+}
+
+@overflow(wrap)
+@inline
+fn bits4(h: simd<u32, 4>) -> simd<f32, 4> {
+    let s13 = std.simd.u32x4.splat(13u32)
+    let s16 = std.simd.u32x4.splat(16u32)
+    let k = (h ^ (h >> s13)) * std.simd.u32x4.splat(1274126177u32)
+    let m = (k ^ (k >> s16)) & std.simd.u32x4.splat(65535u32)
+    std.simd.u32x4.to_f32(m)
+}
+
+@inline
+fn mix4(h: simd<u32, 4>) -> simd<f32, 4> { bits4(h) * std.simd.f32x4.splat(1.0 / 65535.0) }
+
+test "four-wide noise matches the scalar one" {
+    let xs: [f32; 4] = [0.25, -3.75, 118.5, -90.125]
+    let ys: [f32; 4] = [7.5, 2.25, -41.75, 1200.5]
+    let v = std.simd.f32x4.to_array(value4(std.simd.f32x4.from_array(xs), std.simd.f32x4.from_array(ys)))
+    let e = std.simd.f32x4.to_array(exact4(std.simd.f32x4.from_array(xs), std.simd.f32x4.from_array(ys)))
+    for i in 0u64..4 {
+        assert std.f32.abs(v[i] - value(xs[i], ys[i])) < 0.0001
+        assert e[i] == value(xs[i], ys[i])
+    }
+}

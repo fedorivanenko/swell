@@ -1,0 +1,274 @@
+/// Directional Gerstner spectrum over variable depth.
+///
+/// Every component keeps a fixed frequency and alongshore wavenumber. Its onshore phase is the
+/// precomputed integral of k_z(z), so crests slow, bunch and refract over the seabed without any
+/// phase jumps. Amplitude follows energy flux, then saturates at a depth-limited height.
+namespace swell.waves
+
+pub const COUNT: u64 = 8
+/// The long-period components that lean forward as they shoal.
+pub const LEANING: u64 = 3
+pub const TABLE: u64 = 1024
+pub const TABLE_LEN: u64 = 8192
+pub const TABLE_STEP: f32 = 3.0
+/// Table origin, slightly inland so run-up is covered.
+pub const TABLE_Z0: f32 = -30.0
+/// Upper bound on the summed horizontal pinch; below 1 the surface cannot fold.
+/// Leaves room for the focusing gain, which reaches about 1.32.
+pub const MAX_PINCH: f32 = 0.72
+
+@repr(C)
+pub struct Sea {
+    omega: [f32; 8]
+    kx: [f32; 8]
+    offset: [f32; 8]
+    phase: [f32; 8]
+    /// Per depth-table entry, all eight waves side by side.
+    path: [f32; 8192]
+    /// Onshore wavenumber, the slope of `path`.
+    kz: [f32; 8192]
+    amp: [f32; 8192]
+    /// Horizontal displacement gain along x and z.
+    push_x: [f32; 8192]
+    push_z: [f32; 8192]
+    lean: [f32; 1024]
+    /// 0 offshore, towards 1 where waves are depth-limited.
+    surf: [f32; 1024]
+}
+
+@derive(Copy)
+pub struct Point { x: f32, y: f32, z: f32 }
+
+const PERIOD: [f32; 8] = [15.0, 13.1, 17.2, 10.3, 7.6, 5.7, 4.3, 3.4]
+const ANGLE: [f32; 8] = [0.03, -0.13, 0.16, -0.24, 0.32, -0.45, 0.55, -0.2]
+const AMPLITUDE: [f32; 8] = [10.5, 2.6, 2.3, 0.7, 0.35, 0.2, 0.11, 0.07]
+
+/// Rebuilds the spectrum. `size` scales every amplitude; `seed` sets starting phases.
+pub fn configure(mut sea: Sea, size: f32, seed: u32) {
+    for w in 0u64..COUNT {
+        let omega = std.f32.TAU / PERIOD[w]
+        let deep = bathymetry_k(omega, 200.0)
+        sea.omega[w] = omega
+        sea.kx[w] = deep * std.f32.sin(ANGLE[w])
+        sea.offset[w] = swell.noise.hash(seed.to_i32(), w.to_i32()) * std.f32.TAU
+        let path: f32 = 0.0
+        for i in 0u64..TABLE {
+            let h = table_depth(i)
+            let k = bathymetry_k(omega, h)
+            let kx = sea.kx[w]
+            let kz = std.f32.sqrt(swell.wide.max(k * k - kx * kx, 0.0))
+            path += kz * TABLE_STEP
+            let flux = swell.bathymetry.group_speed(omega, deep, 200.0) / swell.bathymetry.group_speed(omega, k, h)
+            let at = i * COUNT + w
+            sea.path[at] = path
+            sea.kz[at] = kz
+            sea.amp[at] = AMPLITUDE[w] * size * std.f32.sqrt(flux)
+            // Orbits flatten into ellipses in shallow water, which sharpens crests.
+            let flat = 1.0 / std.f32.tanh(k * h)
+            sea.push_x[at] = flat * kx / k
+            sea.push_z[at] = flat * kz / k
+        }
+    }
+    for i in 0u64..TABLE { limit(mut sea, i) }
+    advance(mut sea, 0u32, 60.0)
+}
+
+fn bathymetry_k(omega: f32, h: f32) -> f32 { swell.bathymetry.wavenumber(omega, h) }
+
+fn table_depth(i: u64) -> f32 {
+    swell.wide.max(swell.bathymetry.depth(TABLE_Z0 + i.to_f32() * TABLE_STEP), swell.bathymetry.MIN_DEPTH)
+}
+
+/// Applies the depth-limited height and the no-folding bound to one table column.
+fn limit(mut sea: Sea, i: u64) {
+    let h = table_depth(i)
+    let total: f32 = 0.0
+    for w in 0u64..COUNT { total += sea.amp[i * COUNT + w] }
+    // The components rarely all align, so the sum may exceed the 0.78 h breaker height a little.
+    let ratio = total / ((0.70 + 0.30 * swell.wide.smoothstep(10.0, 26.0, h)) * h)
+    let r2 = ratio * ratio
+    let scale = 1.0 / std.f32.sqrt(std.f32.sqrt(1.0 + r2 * r2))
+    sea.surf[i] = 1.0 - scale
+    let pinch: f32 = 0.0
+    for w in 0u64..COUNT {
+        let at = i * COUNT + w
+        sea.amp[at] *= scale
+        let k = bathymetry_k(sea.omega[w], h)
+        pinch += k * sea.amp[at] / std.f32.tanh(k * h)
+    }
+    // Linear theory underestimates crest sharpness near breaking, so lean towards the bound there.
+    let bound = MAX_PINCH / swell.wide.max(pinch, 0.0001)
+    let peaked = swell.wide.min(1.0 + 1.6 * sea.surf[i], bound)
+    let gain = swell.wide.min(peaked, bound)
+    for w in 0u64..COUNT {
+        let at = i * COUNT + w
+        sea.push_x[at] *= sea.amp[at] * gain
+        sea.push_z[at] *= sea.amp[at] * gain
+    }
+    sea.lean[i] = 0.7 * (1.0 - swell.wide.smoothstep(6.0, 50.0, h))
+}
+
+/// Sets component phases for a tick. Reduced in f64 so long runs keep full precision.
+pub fn advance(mut sea: Sea, tick: u32, rate: f64) {
+    let t = tick.to_f64() / rate
+    for w in 0u64..COUNT {
+        let turns = t * sea.omega[w].to_f64() / 6.283185307179586
+        let part = turns - std.f64.floor(turns)
+        sea.phase[w] = part.to_f32() * std.f32.TAU + sea.offset[w]
+    }
+}
+
+@derive(Copy)
+pub struct Slot { i: u64, t: f32 }
+
+/// Table position for an offshore distance.
+pub fn slot(z: f32) -> Slot {
+    let f = swell.wide.clamp((z - TABLE_Z0) / TABLE_STEP, 0.0, (TABLE - 2).to_f32())
+    let i = f.to_u32().to_u64()
+    Slot { i: i, t: f - i.to_f32() }
+}
+
+/// One wave's value at a table position.
+@inline
+pub fn sample(table: [f32], w: u64, s: Slot) -> f32 {
+    let a = table[s.i * COUNT + w]
+    a + (table[(s.i + 1) * COUNT + w] - a) * s.t
+}
+
+@inline
+fn lean_at(sea: Sea, s: Slot) -> f32 { sea.lean[s.i] + (sea.lean[s.i + 1] - sea.lean[s.i]) * s.t }
+
+/// sin(2 pi a) to about 0.001, for the per-vertex sums.
+@inline
+pub fn sin_turns(a: f32) -> f32 {
+    let t = a - std.f32.floor(a + 0.5)
+    let p = 8.0 * t - 16.0 * t * std.f32.abs(t)
+    p * (0.775 + 0.225 * std.f32.abs(p))
+}
+
+/// `sin_turns` for four angles.
+@inline(always)
+fn sin4(a: simd<f32, 4>) -> simd<f32, 4> {
+    let t = a - swell.wide.floor(a + std.simd.f32x4.splat(0.5))
+    let p = std.simd.f32x4.splat(8.0) * t - std.simd.f32x4.splat(16.0) * t * swell.wide.abs4(t)
+    p * (std.simd.f32x4.splat(0.775) + std.simd.f32x4.splat(0.225) * swell.wide.abs4(p))
+}
+
+/// Turns of phase for waves 0..4 or 4..8; only the first three lean.
+@inline(always)
+fn turns(a: simd<f32, 4>, lean: f32, half: u64) -> simd<f32, 4> {
+    let tau = std.simd.f32x4.splat(std.f32.TAU)
+    if half == 1 { return a / tau }
+    let l = std.simd.f32x4.from_array([lean, lean, lean, 0.0])
+    (a + l * sin4(a / tau + std.simd.f32x4.splat(0.25))) / tau
+}
+
+/// Surface state used to decide breaking.
+@derive(Copy)
+pub struct Crest {
+    x: f32
+    y: f32
+    z: f32
+    /// Onshore wavenumber of the main swell.
+    k: f32
+    /// Onshore water speed over wave speed, summed over the components that matter.
+    ratio: f32
+}
+
+/// Components long enough to drive breaking.
+const DRIVING: u64 = 5
+
+@inline(always)
+pub fn crest(sea: Sea, x: f32, z: f32, delay: f32, gain: f32) -> Crest {
+    let s = slot(z)
+    let lean = lean_at(sea, s)
+    let y: [f32; 8] = [0.0; 8]
+    let back: [f32; 8] = [0.0; 8]
+    let fast: [f32; 8] = [0.0; 8]
+    let g = std.simd.f32x4.splat(gain)
+    let k: f32 = 0.0
+    for half in 0u64..2 {
+        let a = std.simd.f32x4.load_slice(sea.kx, half * 4) * std.simd.f32x4.splat(x) + swell.wide.blend(sea.path, s.i, s.t, half)
+            + std.simd.f32x4.load_slice(sea.phase, half * 4) + std.simd.f32x4.load_slice(sea.omega, half * 4) * std.simd.f32x4.splat(delay)
+        let turn = turns(a, lean, half)
+        let cs = sin4(turn + std.simd.f32x4.splat(0.25))
+        let push = swell.wide.blend(sea.push_z, s.i, s.t, half) * g
+        let kz = swell.wide.blend(sea.kz, s.i, s.t, half)
+        if half == 0 { k = std.simd.f32x4.lane(kz, 0) }
+        std.simd.f32x4.store_slice(swell.wide.blend(sea.amp, s.i, s.t, half) * g * cs, mut y, half * 4)
+        std.simd.f32x4.store_slice(push * sin4(turn), mut back, half * 4)
+        std.simd.f32x4.store_slice(kz * push * cs, mut fast, half * 4)
+    }
+    let c = Crest { x: x, y: 0.0, z: z, k: k, ratio: 0.0 }
+    for w in 0u64..DRIVING {
+        c.y += y[w]
+        c.z -= back[w]
+        c.ratio += fast[w]
+    }
+    c
+}
+
+/// The spectrum at one offshore distance, so a whole mesh row shares its table lookups.
+pub struct Row { z: f32, lean: f32, angle: [f32; 8], amp: [f32; 8], push_x: [f32; 8], push_z: [f32; 8] }
+
+@inline(always)
+pub fn row(sea: Sea, z: f32) -> Row {
+    let s = slot(z)
+    let r = Row { z: z, lean: lean_at(sea, s), angle: [0.0; 8], amp: [0.0; 8], push_x: [0.0; 8], push_z: [0.0; 8] }
+    for half in 0u64..2 {
+        let at = half * 4
+        std.simd.f32x4.store_slice(swell.wide.blend(sea.path, s.i, s.t, half) + std.simd.f32x4.load_slice(sea.phase, at), mut r.angle, at)
+        std.simd.f32x4.store_slice(swell.wide.blend(sea.amp, s.i, s.t, half), mut r.amp, at)
+        std.simd.f32x4.store_slice(swell.wide.blend(sea.push_x, s.i, s.t, half), mut r.push_x, at)
+        std.simd.f32x4.store_slice(swell.wide.blend(sea.push_z, s.i, s.t, half), mut r.push_z, at)
+    }
+    r
+}
+
+/// Displaced surface position of the water parcel whose rest position is (x, row.z).
+/// `delay` and `focus` come from the refraction map in swell.bathymetry.
+@inline(always)
+pub fn surface(sea: Sea, r: Row, x: f32, delay: f32, focus: f32) -> Point {
+    let dx: [f32; 8] = [0.0; 8]
+    let dy: [f32; 8] = [0.0; 8]
+    let dz: [f32; 8] = [0.0; 8]
+    let f = std.simd.f32x4.splat(focus)
+    for half in 0u64..2 {
+        let at = half * 4
+        let a = std.simd.f32x4.load_slice(sea.kx, at) * std.simd.f32x4.splat(x) + std.simd.f32x4.load_slice(r.angle, at)
+            + std.simd.f32x4.load_slice(sea.omega, at) * std.simd.f32x4.splat(delay)
+        let turn = turns(a, r.lean, half)
+        let sn = sin4(turn)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(r.amp, at) * f * sin4(turn + std.simd.f32x4.splat(0.25)), mut dy, at)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(r.push_x, at) * f * sn, mut dx, at)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(r.push_z, at) * f * sn, mut dz, at)
+    }
+    let p = Point { x: x, y: 0.0, z: r.z }
+    for w in 0u64..COUNT {
+        p.y += dy[w]
+        p.x -= dx[w]
+        p.z -= dz[w]
+    }
+    p
+}
+
+@derive(Copy)
+pub struct Point4 { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+
+/// `surface` for four parcels in one row.
+@inline(always)
+pub fn surface4(sea: Sea, r: Row, x: simd<f32, 4>, delay: simd<f32, 4>, focus: simd<f32, 4>) -> Point4 {
+    let p = Point4 { x: x, y: std.simd.f32x4.splat(0.0), z: std.simd.f32x4.splat(r.z) }
+    let tau = std.simd.f32x4.splat(std.f32.TAU)
+    let quarter = std.simd.f32x4.splat(0.25)
+    for w in 0u64..COUNT {
+        let a = std.simd.f32x4.splat(sea.kx[w]) * x + std.simd.f32x4.splat(r.angle[w]) + std.simd.f32x4.splat(sea.omega[w]) * delay
+        if w < LEANING { a = a + std.simd.f32x4.splat(r.lean) * sin4(a / tau + quarter) }
+        let turn = a / tau
+        let sn = sin4(turn)
+        p.y = p.y + std.simd.f32x4.splat(r.amp[w]) * focus * sin4(turn + quarter)
+        p.x = p.x - std.simd.f32x4.splat(r.push_x[w]) * focus * sn
+        p.z = p.z - std.simd.f32x4.splat(r.push_z[w]) * focus * sn
+    }
+    p
+}

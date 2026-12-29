@@ -1,0 +1,227 @@
+/// Recorded pictures: a loop of character frames, packed small and unpacked one frame at a time.
+///
+/// Each cell is coded as its change since the frame before by an adaptive binary range coder. The
+/// odds of a change come from what the cell did last time and what its neighbours just did. Writing
+/// and reading share all of that, so they cannot disagree.
+namespace swell.tape
+
+pub const CELLS: u64 = 80000
+/// Odds tables: whether a cell changes, which way, and how far.
+const MOVES: u64 = 1188
+const WAYS: u64 = 594
+const FAR: u64 = 64
+const MODELS: u64 = 1846
+const GLYPHS: u32 = 22
+/// File header: columns, rows and frames, two bytes each.
+pub const HEADER: u64 = 6
+/// Room for the largest packed frame.
+pub const ROOM: u64 = 131072
+/// How far past its band a tone must go before the character changes, in bands. Stops flicker.
+const STICK: f32 = 0.7
+
+@repr(C)
+pub struct Tape {
+    /// Four bytes a cell, as in swell.wasm: glyph, tone, two unused. First, so its pointer is the Tape's.
+    cells: [u8; 320000]
+    /// Packed bytes of the frame just written.
+    out: [u8; 131072]
+    used: u32
+    /// Characters being recorded, after steadying.
+    held: [u8; 80000]
+    settled: bool
+    glyph: [u8; 80000]
+    /// Last change of each cell, plus 32.
+    moved: [u8; 80000]
+    /// Two estimates of the odds of a 1, one quick to adapt and one slow.
+    quick: [u16; 1846]
+    slow: [u16; 1846]
+    /// Range coder.
+    low: u32
+    high: u32
+    code: u32
+    at: u32
+    writing: bool
+    cols: u32
+    rows: u32
+    frames: u32
+    frame: u32
+}
+
+fn restart(mut t: Tape) {
+    for i in 0u64..CELLS {
+        t.glyph[i] = 0u8
+        t.moved[i] = 32u8
+    }
+    for i in 0u64..MODELS {
+        t.quick[i] = 32768u16
+        t.slow[i] = 32768u16
+    }
+    t.low = 0u32
+    t.high = 4294967295u32
+    t.frame = 0u32
+    t.used = 0u32
+}
+
+/// Starts writing. The header goes out with the first frame. Returns 0, or 1 for a bad size.
+pub fn record(mut t: Tape, cols: u32, rows: u32, frames: u32) -> u32 {
+    if cols == 0u32 || rows == 0u32 || frames == 0u32 || frames > 65535u32 || cols > 65535u32 || rows > 65535u32 { return 1u32 }
+    if cols.to_u64() * rows.to_u64() > CELLS { return 1u32 }
+    restart(mut t)
+    t.settled = false
+    t.cols = cols
+    t.rows = rows
+    t.frames = frames
+    t.writing = true
+    0u32
+}
+
+/// Starts playing. Returns 0, or 1 if this is not a tape.
+pub fn open(mut t: Tape, data: [u8]) -> u32 {
+    if data.len() < HEADER + 4 { return 1u32 }
+    let cols = data[0].to_u32() | (data[1].to_u32() << 8u32)
+    let rows = data[2].to_u32() | (data[3].to_u32() << 8u32)
+    let frames = data[4].to_u32() | (data[5].to_u32() << 8u32)
+    if record(mut t, cols, rows, frames) != 0u32 { return 1u32 }
+    t.writing = false
+    rewind(mut t, data)
+    0u32
+}
+
+fn rewind(mut t: Tape, data: [u8]) {
+    restart(mut t)
+    t.at = HEADER.to_u32()
+    t.code = 0u32
+    for _ in 0u32..4u32 { t.code = (t.code << 8u32) | next(mut t, data) }
+}
+
+@overflow(wrap)
+@inline
+fn next(mut t: Tape, data: [u8]) -> u32 {
+    let i = t.at.to_u64()
+    if i >= data.len() { return 0u32 }
+    t.at += 1u32
+    data[i].to_u32()
+}
+
+fn put(mut t: Tape, byte: u32) {
+    if t.used.to_u64() < ROOM { t.out[t.used.to_u64()] = (byte & 255u32).to_u8() }
+    t.used += 1u32
+}
+
+/// Codes one yes or no with the odds in model `m`: writes `value`, or reads and returns it.
+@overflow(wrap)
+@inline
+fn bit(mut t: Tape, data: [u8], m: u64, value: bool) -> bool {
+    let odds = std.num.max((t.quick[m].to_u32() + t.slow[m].to_u32()) >> 1u32, 32u32)
+    let span = t.high - t.low
+    let mid = t.low + (span >> 16u32) * odds + (((span & 65535u32) * odds) >> 16u32)
+    let yes = if t.writing { value } else { t.code <= mid }
+    if yes {
+        t.high = mid
+        t.quick[m] += (65535u16 - t.quick[m]) >> 4u16
+        t.slow[m] += (65535u16 - t.slow[m]) >> 7u16
+    } else {
+        t.low = mid + 1u32
+        t.quick[m] -= t.quick[m] >> 4u16
+        t.slow[m] -= t.slow[m] >> 7u16
+    }
+    while ((t.low ^ t.high) & 4278190080u32) == 0u32 {
+        if t.writing { put(mut t, t.high >> 24u32) } else { t.code = (t.code << 8u32) | next(mut t, data) }
+        t.low = t.low << 8u32
+        t.high = (t.high << 8u32) | 255u32
+    }
+    yes
+}
+
+/// 0 for no change, 1 up, 2 down.
+@inline
+fn way(moved: u32) -> u64 { if moved == 32u32 { 0u64 } else if moved > 32u32 { 1u64 } else { 2u64 } }
+
+@inline
+fn size(moved: u32) -> u32 { if moved > 32u32 { moved - 32u32 } else { 32u32 - moved } }
+
+/// Codes one cell and returns its new character. `want` is ignored when reading.
+@inline
+fn cell(mut t: Tape, data: [u8], at: u64, cols: u64, want: u32) -> u32 {
+    let was = t.glyph[at].to_u32()
+    let left = if at > 0 { t.moved[at - 1].to_u32() } else { 32u32 }
+    let up = if at >= cols { t.moved[at - cols].to_u32() } else { 32u32 }
+    let next_up = if at + 1 > cols && t.moved[at + 1 - cols] != 32u8 { 1u64 } else { 0u64 }
+    let near = ((way(t.moved[at].to_u32()) * 3 + way(left)) * 3 + way(up)) * GLYPHS.to_u64() + was.to_u64()
+    if !bit(mut t, data, near * 2 + next_up, want != was) {
+        t.moved[at] = 32u8
+        return was
+    }
+    // At either end of the ramp there is only one way to go.
+    let rise = if was == 0u32 { true } else if was == GLYPHS - 1u32 { false } else { bit(mut t, data, MOVES + near, want > was) }
+    let most = if rise { GLYPHS - 1u32 - was } else { was }
+    let goal = if want > was { want - was } else { was - want }
+    let jump = std.num.min(std.num.max(size(left), size(up)), 3u32).to_u64()
+    let far: u32 = 1u32
+    while far < most && bit(mut t, data, MOVES + WAYS + (std.num.min(far - 1u32, 7u32).to_u64() * 4 + jump) * 2 + (if rise { 1u64 } else { 0u64 }), goal > far) { far += 1u32 }
+    let now = if rise { was + far } else { was - far }
+    t.moved[at] = (if rise { 32u32 + far } else { 32u32 - far }).to_u8()
+    t.glyph[at] = now.to_u8()
+    now
+}
+
+/// Picks each cell's character, keeping the one it has until the tone is clearly past it.
+/// Call it alone on the pictures just before the first, so the start of a loop follows its end.
+pub fn settle(mut t: Tape, picture: [u8]) {
+    let n = t.cols.to_u64() * t.rows.to_u64()
+    if picture.len() < n * 4 { return }
+    for at in 0u64..n {
+        let band = picture[at * 4 + 1].to_f32() / 255.0 * GLYPHS.to_f32()
+        let was = t.held[at].to_f32()
+        if t.settled && band > was - STICK && band < was + 1.0 + STICK { continue }
+        t.held[at] = std.num.min(band.to_u32(), GLYPHS - 1u32).to_u8()
+    }
+    t.settled = true
+}
+
+/// Packs one picture, given as cells, into `out`; `used` bytes of it are valid. The last frame closes the tape.
+pub fn write(mut t: Tape, picture: [u8]) -> u32 {
+    let n = t.cols.to_u64() * t.rows.to_u64()
+    if !t.writing || t.frame >= t.frames || picture.len() < n * 4 { return 0u32 }
+    settle(mut t, picture)
+    t.used = 0u32
+    if t.frame == 0u32 {
+        put(mut t, t.cols)
+        put(mut t, t.cols >> 8u32)
+        put(mut t, t.rows)
+        put(mut t, t.rows >> 8u32)
+        put(mut t, t.frames)
+        put(mut t, t.frames >> 8u32)
+    }
+    let none: [u8; 1] = [0u8]
+    for at in 0u64..n {
+        let want = t.held[at].to_u32()
+        cell(mut t, none, at, t.cols.to_u64(), want)
+    }
+    t.frame += 1u32
+    if t.frame == t.frames { for i in 0u32..4u32 { put(mut t, t.low >> (24u32 - 8u32 * i)) } }
+    t.used
+}
+
+/// Unpacks the next frame into `cells`, starting again after the last. Returns the frame's number.
+pub fn play(mut t: Tape, data: [u8]) -> u32 {
+    if t.writing || t.cols == 0u32 { return 0u32 }
+    if t.frame >= t.frames { rewind(mut t, data) }
+    let cols = t.cols.to_u64()
+    for at in 0u64..cols * t.rows.to_u64() {
+        let g = cell(mut t, data, at, cols, 0u32)
+        t.cells[at * 4] = g.to_u8()
+        t.cells[at * 4 + 1] = ((g * 510u32 + 255u32) / (2u32 * GLYPHS)).to_u8()
+    }
+    t.frame += 1u32
+    t.frame - 1u32
+}
+
+/// Fades picture `a` towards `b`: all `a` at 0, all `b` at 1. Joins the end of a loop to its start.
+pub fn fade(mut a: [u8], b: [u8], amount: f32) {
+    let s = swell.wide.smoothstep(0.0, 1.0, amount)
+    for i in 0u64..std.num.min(a.len(), b.len()) {
+        let from_ = a[i].to_f32()
+        a[i] = (from_ + (b[i].to_f32() - from_) * s + 0.5).to_u8()
+    }
+}

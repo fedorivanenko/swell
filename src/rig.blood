@@ -1,0 +1,299 @@
+/// The curling lip: hand-drawn outlines of a breaking wave, posed on each crest by the physics.
+///
+/// Every crest keeps a breaking stage for each strip of shore. The sea says where the crest is, how
+/// tall it is and when it gives way; the outlines say what shape it then takes.
+namespace swell.rig
+
+pub const WAVES: u64 = 16
+pub const COLS: u64 = 80
+/// Points along an outline, from the trough in front, up the face, round the lip and down the back.
+pub const POINTS: u64 = 64
+const CONTROLS: u64 = 13
+/// Drawn outlines, for stages 1 to 5. Stages 0 and 6 are the plain sea surface.
+const KEYS: u64 = 5
+pub const DONE: f32 = 6.0
+/// Smallest crest that curls, metres above still water.
+const LEAST: f32 = 3.5
+/// Curling stops here; closer in the wave is whitewater.
+const NEAR: f32 = 110.0
+
+@repr(C)
+pub struct Rig {
+    /// Which crest a slot holds, then its lead over the main swell's crest in ring slots, and stage.
+    id: [u32; 1280]
+    lead: [f32; 1280]
+    stage: [f32; 1280]
+    /// Smoothed outlines: forward and up, in units of the face height.
+    ahead: [f32; 320]
+    up: [f32; 320]
+    /// Rest position of each point: 1 at the front end, 0 at the crest, -1 at the back end.
+    rest: [f32; 64]
+    /// How firmly a point follows the outline.
+    hold: [f32; 64]
+    lip: [f32; 64]
+    cave: [f32; 64]
+    front: [f32; 64]
+}
+
+/// One crest along the shore, every 4 m from -1024 m.
+@repr(C)
+pub struct Line {
+    z: [f32; 512]
+    /// Crest position on the moving surface.
+    px: [f32; 512]
+    py: [f32; 512]
+    pz: [f32; 512]
+    /// Face height, and rest lengths in front of and behind the crest.
+    rise: [f32; 512]
+    fore: [f32; 512]
+    aft: [f32; 512]
+    stage: [f32; 512]
+    /// 0 plain sea, 1 fully posed.
+    grip: [f32; 512]
+}
+pub const LINE_X0: f32 = -1024.0
+pub const LINE_DX: f32 = 4.0
+
+// Controls: front end, trough, lower face, mid face, upper face, ceiling, under the lip, lip tip,
+// top of the lip, shoulder, crest, upper back, back end.
+const AHEAD: [f32; 65] = [
+    2.60, 1.60, 1.00, 0.70, 0.50, 0.36, 0.26, 0.18, 0.10, 0.04, -0.06, -0.80, -1.80,
+    2.60, 1.50, 0.80, 0.48, 0.34, 0.34, 0.42, 0.54, 0.46, 0.28, -0.02, -0.75, -1.80,
+    2.60, 1.60, 0.78, 0.34, 0.18, 0.28, 0.62, 1.02, 0.98, 0.62, 0.10, -0.65, -1.80,
+    2.60, 1.90, 0.95, 0.36, 0.14, 0.26, 0.76, 1.36, 1.46, 1.02, 0.24, -0.55, -1.80,
+    2.60, 2.15, 1.90, 1.72, 1.56, 1.40, 1.22, 1.04, 0.84, 0.54, 0.10, -0.60, -1.80]
+const UP: [f32; 65] = [
+    0.00, 0.02, 0.14, 0.34, 0.54, 0.71, 0.84, 0.93, 0.98, 1.01, 1.02, 0.85, 0.50,
+    0.00, 0.00, 0.08, 0.27, 0.50, 0.70, 0.81, 0.85, 0.95, 1.03, 1.04, 0.86, 0.50,
+    0.00, 0.00, 0.04, 0.20, 0.46, 0.72, 0.76, 0.60, 0.77, 0.98, 1.04, 0.84, 0.50,
+    0.00, 0.00, 0.02, 0.13, 0.38, 0.64, 0.62, 0.08, 0.30, 0.76, 0.97, 0.80, 0.50,
+    0.00, 0.16, 0.40, 0.56, 0.66, 0.73, 0.79, 0.84, 0.88, 0.93, 0.96, 0.83, 0.50]
+const REST: [f32; 13] = [1.0, 0.74, 0.52, 0.40, 0.31, 0.245, 0.185, 0.135, 0.09, 0.045, 0.0, -0.45, -1.0]
+const HOLD: [f32; 13] = [0.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.4, 0.0]
+const LIP: [f32; 13] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 1.0, 1.0, 0.65, 0.15, 0.0, 0.0]
+const CAVE: [f32; 13] = [0.0, 0.0, 0.25, 0.8, 1.0, 1.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+const FRONT: [f32; 13] = [0.0, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.5, 0.1, 0.0]
+
+/// Catmull-Rom through four neighbouring values.
+fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+fn trace(controls: [f32], base: u64, p: u64) -> f32 {
+    let f = p.to_f32() / (POINTS - 1).to_f32() * (CONTROLS - 1).to_f32()
+    let i = std.num.min(f.to_u32().to_u64(), CONTROLS - 2)
+    let before = if i == 0 { 0u64 } else { i - 1 }
+    let after = std.num.min(i + 2, CONTROLS - 1)
+    curve(controls[base + before], controls[base + i], controls[base + i + 1], controls[base + after], f - i.to_f32())
+}
+
+pub fn reset(mut g: Rig) {
+    for i in 0u64..WAVES * COLS {
+        g.id[i] = 0u32
+        g.lead[i] = 0.0
+        g.stage[i] = 0.0
+    }
+    for p in 0u64..POINTS {
+        for k in 0u64..KEYS {
+            g.ahead[k * POINTS + p] = trace(AHEAD, k * CONTROLS, p)
+            g.up[k * POINTS + p] = trace(UP, k * CONTROLS, p)
+        }
+        g.rest[p] = trace(REST, 0, p)
+        g.hold[p] = swell.wide.clamp(trace(HOLD, 0, p), 0.0, 1.0)
+        g.lip[p] = swell.wide.clamp(trace(LIP, 0, p), 0.0, 1.0)
+        g.cave[p] = swell.wide.clamp(trace(CAVE, 0, p), 0.0, 1.0)
+        g.front[p] = swell.wide.clamp(trace(FRONT, 0, p), 0.0, 1.0)
+    }
+    // The ends must meet the plain surface exactly.
+    g.hold[0] = 0.0
+    g.hold[POINTS - 1] = 0.0
+}
+
+/// Ring slots between crests of the main swell.
+@inline
+pub fn period(sea: swell.waves.Sea) -> f64 {
+    std.f32.TAU.to_f64() / sea.omega[0].to_f64() * swell.breaking.SLOTS_PER_SECOND.to_f64()
+}
+
+/// Ring slot of the main swell's crest number n.
+@inline
+pub fn centre(sea: swell.waves.Sea, n: u32) -> f64 {
+    n.to_f64() * period(sea) - sea.offset[0].to_f64() / sea.omega[0].to_f64() * swell.breaking.SLOTS_PER_SECOND.to_f64()
+}
+
+/// The crest number a ring slot belongs to.
+@inline
+pub fn number(sea: swell.waves.Sea, slot: f64) -> u32 {
+    number_from(slot, centre(sea, 0u32), period(sea))
+}
+
+/// `number` with the first crest's slot and the period already worked out.
+@inline(always)
+pub fn number_from(slot: f64, first: f64, period: f64) -> u32 {
+    std.f64.floor((slot - first) / period + 0.5).to_u32()
+}
+
+@inline
+pub fn stage_of(g: Rig, n: u32, i: u64) -> f32 {
+    let at = (n % 16u32).to_u64() * COLS + i
+    if g.id[at] == n { g.stage[at] } else { 0.0 }
+}
+
+/// Whitewater waits for the lip to land.
+@inline
+pub fn landed(stage: f32, y: f32, z: f32) -> f32 {
+    if stage > 0.0 { swell.wide.smoothstep(3.6, 4.3, stage) }
+    else if y > LEAST && z > NEAR { 0.0 }
+    else { 1.0 }
+}
+
+/// The falling lip churns up the whole face in front of the crest. Strength at a ring slot.
+pub fn churn(g: Rig, sea: swell.waves.Sea, n: u32, i: u64, slot: f64, stage: f32) -> f32 {
+    if stage < 3.8 || stage >= DONE { return 0.0 }
+    let ahead = centre(sea, n).to_f32() + g.lead[(n % 16u32).to_u64() * COLS + i] - slot.to_f32()
+    if ahead < 0.0 || ahead > 18.0 { return 0.0 }
+    swell.wide.smoothstep(3.8, 4.4, stage) * (1.0 - ahead / 18.0)
+}
+
+/// The highest point found on one crest in one strip of shore.
+@derive(Copy)
+pub struct Peak { n: u32, slot: f64, y: f32, z: f32, ratio: f32, onset: f32, c: swell.waves.Crest }
+
+/// Follows a crest and moves its breaking on by `dt` seconds.
+pub fn follow(mut g: Rig, mut spray: swell.spray.Spray, sea: swell.waves.Sea, i: u64, k: Peak, wind: f32, dt: f32) {
+    let at = (k.n % 16u32).to_u64() * COLS + i
+    let want = swell.wide.clamp((k.slot - centre(sea, k.n)).to_f32(), -14.0, 14.0)
+    if g.id[at] != k.n {
+        g.id[at] = k.n
+        g.lead[at] = want
+        g.stage[at] = 0.0
+    }
+    g.lead[at] += (want - g.lead[at]) * 0.12
+    let stage = g.stage[at]
+    if stage >= DONE { return }
+    if stage <= 0.0 {
+        if k.y < LEAST || k.z < NEAR { return }
+        // Next to a strip that is already curling, a steep crest is pulled over: the wave peels.
+        let left = if i > 0 { stage_of(g, k.n, i - 1) } else { 0.0 }
+        let right = if i + 1 < COLS { stage_of(g, k.n, i + 1) } else { 0.0 }
+        let pulled = swell.wide.max(left, right) > 0.15 && k.ratio > 0.30
+        if k.onset > 0.50 || pulled { g.stage[at] = 0.01 }
+        return
+    }
+    // Taller lips take longer to fall. The collapse is slower than the throw.
+    let pace = std.f32.sqrt(12.0 / swell.wide.clamp(k.y, 3.0, 16.0)) * (if stage < 1.0 { 0.45 } else if stage < 4.0 { 0.85 } else { 0.7 })
+    g.stage[at] = swell.wide.min(stage + dt * pace, DONE)
+    let face = k.y * 1.5
+    if stage > 1.6 && stage < 4.0 {
+        let u = -0.1 + 0.5 * (stage - 1.6)
+        swell.spray.fling(mut spray, 0.30, k.c.x, k.y - 0.12 * face * (stage - 1.6), k.z - u * face, 2.0 + 2.0 * wind, 11.0)
+    }
+    if stage > 3.7 && stage < 5.0 {
+        for _ in 0u32..2u32 { swell.spray.fling(mut spray, 0.75, k.c.x, k.y - 0.75 * face, k.z - 1.35 * face, 0.95 * std.f32.sqrt(2.0 * 5.2 * face), 12.0) }
+    }
+}
+
+/// Mean over neighbouring strips, so the lip tapers along the shore and never tears.
+fn blur(from_: [f32], base: u64, i: u64) -> f32 {
+    let sum: f32 = 0.0
+    for d in 0u64..5 {
+        let c = if i + d < 2 { 0u64 } else { std.num.min(i + d - 2, COLS - 1) }
+        sum += from_[base + c]
+    }
+    sum * 0.2
+}
+
+fn grip(stage: f32) -> f32 {
+    swell.wide.smoothstep(0.0, 1.0, stage) * (1.0 - swell.wide.smoothstep(5.0, 6.0, stage))
+}
+
+/// Whether any strip of crest n is curling.
+pub fn active(g: Rig, n: u32) -> bool {
+    for i in 0u64..COLS {
+        let s = stage_of(g, n, i)
+        if s > 0.0 && s < DONE { return true }
+    }
+    false
+}
+
+/// Traces crest n along the shore between two table entries.
+pub fn trace_line(mut l: Line, g: Rig, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, n: u32, from_: u64, to: u64) {
+    let base = (n % 16u32).to_u64() * COLS
+    let now = tick.to_f64() / swell.breaking.TICKS_PER_SLOT.to_f64()
+    let ahead = (centre(sea, n) - now).to_f32()
+    let stage: [f32; 80] = [0.0; 80]
+    let held: [f32; 80] = [0.0; 80]
+    let hold: [f32; 80] = [0.0; 80]
+    let lead: [f32; 80] = [0.0; 80]
+    for i in 0u64..COLS { held[i] = grip(g.stage[base + i]) }
+    for i in 0u64..COLS {
+        stage[i] = blur(g.stage, base, i)
+        hold[i] = blur(held, 0, i)
+        lead[i] = blur(g.lead, base, i)
+    }
+    for q in from_..to {
+        let x = LINE_X0 + q.to_f32() * LINE_DX
+        let f = swell.wide.clamp((swell.bathymetry.fold(x) - swell.breaking.X0) / swell.breaking.DX, 0.0, 78.99)
+        let i = f.to_u32().to_u64()
+        let t = f - i.to_f32()
+        l.stage[q] = stage[i] + (stage[i + 1] - stage[i]) * t
+        l.grip[q] = hold[i] + (hold[i + 1] - hold[i]) * t
+        let label = ahead + lead[i] + (lead[i + 1] - lead[i]) * t
+        let z = swell.breaking.find(surf, x, label - sea.kx[0] * x / sea.omega[0] * swell.breaking.SLOTS_PER_SECOND)
+        let c = still(sea, surf, tick, x, z)
+        l.z[q] = z
+        l.px[q] = c.x - x
+        l.py[q] = c.y
+        l.pz[q] = c.z
+        // From the crest to the trough in front, a little under half a wavelength.
+        let half = 3.14159 / swell.waves.sample(sea.kz, 0, swell.waves.slot(z))
+        let fore = swell.wide.clamp(0.80 * half, 6.0, swell.wide.max(z - 15.0, 6.0))
+        l.fore[q] = fore
+        l.aft[q] = 0.5 * fore
+        let foot = still(sea, surf, tick, x, z - fore)
+        l.rise[q] = swell.wide.max(c.y - foot.y, 1.0)
+    }
+}
+
+/// The plain surface at a rest position.
+fn still(sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, x: f32, z: f32) -> swell.waves.Point {
+    let bed = swell.bathymetry.bed(x, z)
+    let b = swell.breaking.sample(surf, tick, x, swell.breaking.label_with(sea, x, z, bed.delay))
+    swell.waves.surface(sea, swell.waves.row(sea, z), x, bed.delay, bed.focus * b.height)
+}
+
+@derive(Copy)
+pub struct At { q: u64, t: f32 }
+
+@inline
+pub fn at(x: f32) -> At {
+    let f = swell.wide.clamp((x - LINE_X0) / LINE_DX, 0.0, 510.99)
+    let q = f.to_u32().to_u64()
+    At { q: q, t: f - q.to_f32() }
+}
+
+@inline
+pub fn read(table: [f32], a: At) -> f32 { table[a.q] + (table[a.q + 1] - table[a.q]) * a.t }
+
+@derive(Copy)
+pub struct Pose { ahead: f32, up: f32, hold: f32, white: f32, cave: f32 }
+
+/// Outline point p at a stage, in units of the face height.
+@inline
+pub fn pose(g: Rig, p: u64, stage: f32, grip: f32, ragged: f32) -> Pose {
+    let f = swell.wide.clamp(stage - 1.0, 0.0, 3.999)
+    let k = f.to_u32().to_u64()
+    let t = f - k.to_f32()
+    let a = k * POINTS + p
+    let b = a + POINTS
+    let thrown = swell.wide.smoothstep(1.4, 2.8, stage)
+    let fallen = swell.wide.smoothstep(3.7, 4.7, stage)
+    let lip = g.lip[p] * thrown
+    Pose {
+        ahead: g.ahead[a] + (g.ahead[b] - g.ahead[a]) * t + 0.30 * ragged * lip * (1.0 - fallen),
+        up: g.up[a] + (g.up[b] - g.up[a]) * t,
+        hold: g.hold[p] * grip,
+        white: grip * swell.wide.max(lip * (0.75 + 0.5 * ragged), g.front[p] * fallen),
+        cave: grip * g.cave[p] * swell.wide.smoothstep(1.3, 2.6, stage) * (1.0 - swell.wide.smoothstep(4.0, 4.8, stage)),
+    }
+}

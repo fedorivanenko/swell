@@ -1,0 +1,86 @@
+/// Ballistic spray: gravity, air drag towards the wind, and a finite life.
+namespace swell.spray
+
+pub const COUNT: u64 = 4096
+pub const LIFE: f32 = 3.6
+
+@repr(C)
+pub struct Spray {
+    x: [f32; 4096]
+    y: [f32; 4096]
+    z: [f32; 4096]
+    vx: [f32; 4096]
+    vy: [f32; 4096]
+    vz: [f32; 4096]
+    /// Seconds left; zero is a free slot.
+    life: [f32; 4096]
+    next: u32
+    random: u32
+}
+
+pub fn reset(mut s: Spray, seed: u32) {
+    for i in 0u64..COUNT { s.life[i] = 0.0 }
+    s.next = 0u32
+    s.random = (seed ^ 0x9e3779b9u32) | 1u32
+}
+
+/// xorshift32, giving 0..1.
+@inline
+fn random(mut s: Spray) -> f32 {
+    let r = s.random
+    r = r ^ (r << 13u32)
+    r = r ^ (r >> 17u32)
+    r = r ^ (r << 5u32)
+    s.random = r
+    (r >> 8u32).to_f32() / 16777216.0
+}
+
+/// Throws spray off a breaking crest. When full, the oldest particle is reused.
+pub fn emit(mut s: Spray, strength: f32, c: swell.waves.Crest, omega: f32, wind: f32, width: f32) {
+    // Taller crests throw far more, which also keeps shore break from using every slot.
+    if random(mut s) > strength * 0.12 * swell.wide.clamp(c.y / 7.0, 0.06, 1.0) { return }
+    let i = (s.next % 4096u32).to_u64()
+    s.next = s.next.wrapping_add(1u32)
+    let speed = omega / c.k
+    let size = swell.wide.min(c.y, 12.0)
+    // Squared, so most droplets stay low and a few fly high.
+    let kick = random(mut s)
+    s.x[i] = c.x + (random(mut s) - 0.5) * width
+    s.y[i] = c.y + random(mut s) * 0.12 * size
+    s.z[i] = c.z + random(mut s) * 2.0
+    s.vx[i] = (random(mut s) - 0.5) * 3.0
+    s.vy[i] = (2.5 + 1.45 * size * kick * kick) * (0.6 + 0.4 * wind)
+    s.vz[i] = 0.0 - speed * (0.35 + 0.45 * random(mut s))
+    s.life[i] = LIFE * (0.45 + 0.55 * random(mut s))
+}
+
+/// Throws one droplet, with the given chance, up at about `kick` and shoreward at about `speed`.
+pub fn fling(mut s: Spray, chance: f32, x: f32, y: f32, z: f32, kick: f32, speed: f32) {
+    if random(mut s) > chance { return }
+    let i = (s.next % 4096u32).to_u64()
+    s.next = s.next.wrapping_add(1u32)
+    s.x[i] = x + (random(mut s) - 0.5) * 5.0
+    s.y[i] = y + random(mut s)
+    s.z[i] = z + (random(mut s) - 0.5) * 3.0
+    s.vx[i] = (random(mut s) - 0.5) * 5.0
+    s.vy[i] = kick * (0.35 + 0.65 * random(mut s))
+    s.vz[i] = 0.0 - speed * (0.6 + 0.5 * random(mut s))
+    s.life[i] = LIFE * (0.35 + 0.5 * random(mut s))
+}
+
+/// One tick. The wind blows offshore, holding crests up and streaming spray back over them.
+pub fn advance(mut s: Spray, wind: f32) {
+    let dt: f32 = 1.0 / 60.0
+    for i in 0u64..COUNT {
+        if s.life[i] <= 0.0 { continue }
+        s.life[i] -= dt
+        let drag = 0.9 * dt
+        s.vx[i] += (2.5 * wind - s.vx[i]) * drag
+        s.vy[i] -= 5.2 * dt + s.vy[i] * drag
+        s.vz[i] += (11.0 * wind - s.vz[i]) * drag
+        s.x[i] += s.vx[i] * dt
+        s.y[i] += s.vy[i] * dt
+        s.z[i] += s.vz[i] * dt
+        if s.y[i] < -6.0 { s.life[i] = 0.0 }
+    }
+}

@@ -1,0 +1,578 @@
+/// Surface mesh, depth-tested rasterizer and lighting.
+namespace swell.raster
+
+pub const NX: u64 = 256
+pub const NZ: u64 = 192
+pub const VERTS: u64 = 49152
+pub const CELLS: u64 = 80000
+/// A curling crest gets its own finer patch, stored after the main mesh.
+pub const PATCHES: u64 = 3
+pub const PATCH_X: u64 = 128
+pub const PATCH: u64 = 8192
+
+@repr(C)
+pub struct Mesh {
+    /// Rest coordinates: these label the water itself, so detail rides with it.
+    rx: [f32; 73728]
+    rz: [f32; 73728]
+    delay: [f32; 49152]
+    focus: [f32; 49152]
+    /// Position on the breaking model's columns.
+    column: [f32; 49152]
+    x: [f32; 73728]
+    y: [f32; 73728]
+    z: [f32; 73728]
+    nx: [f32; 73728]
+    nz: [f32; 73728]
+    /// Travel-time label, and the whitewater sampled with it.
+    label: [f32; 73728]
+    roller: [f32; 73728]
+    sx: [f32; 73728]
+    sy: [f32; 73728]
+    inv: [f32; 73728]
+    /// Darkness inside a curl.
+    cave: [f32; 73728]
+    /// Main-mesh vertices replaced by a patch.
+    hidden: [u32; 49152]
+    /// Patches in use.
+    patches: u32
+    /// Mesh rows that can show in the picture.
+    first: u32
+    last: u32
+}
+
+/// Four spare cells, so the last group of four can always be read whole.
+@repr(C)
+pub struct Frame {
+    inv: [f32; 80004]
+    rx: [f32; 80004]
+    rz: [f32; 80004]
+    nx: [f32; 80004]
+    nz: [f32; 80004]
+    roller: [f32; 80004]
+    cave: [f32; 80004]
+    /// Spray density.
+    mist: [f32; 80004]
+}
+
+@derive(Copy)
+pub struct Shade { light: f32, foam: f32, palette: u8 }
+
+@derive(Copy)
+pub struct Shade4 { light: [f32; 4], foam: [f32; 4], palette: [u8; 4] }
+
+/// Offshore distance of a mesh row: dense through the surf, sparse towards the horizon.
+fn row_z(j: u64) -> f32 {
+    let v = j.to_f32() / (NZ - 1).to_f32()
+    let v2 = v * v
+    let v4 = v2 * v2
+    650.0 * v + 2200.0 * v4 * v4 * v2 - 14.0
+}
+
+/// Lays the mesh out over the visible water. Only needed when the view changes.
+pub fn lay(mut m: Mesh, sea: swell.waves.Sea, cam: swell.camera.Camera) {
+    let first = NZ - 1
+    let last: u64 = 0
+    for j in 0u64..NZ {
+        let z = row_z(j)
+        // Room for the water's own sideways motion.
+        let margin = 3.0 + 11.0 * swell.wide.smoothstep(0.0, 350.0, z)
+        for i in 0u64..NX {
+            let at = j * NX + i
+            let x = swell.camera.across(cam, z, 2.0 * i.to_f32() / (NX - 1).to_f32() - 1.0, margin)
+            m.rx[at] = x
+            m.rz[at] = z
+            let bed = swell.bathymetry.bed(x, z)
+            m.delay[at] = bed.delay
+            m.focus[at] = bed.focus
+            m.column[at] = swell.breaking.column(x)
+            m.label[at] = swell.breaking.label_with(sea, x, z, bed.delay)
+        }
+        if swell.camera.sees(cam, swell.wide.min(m.rx[j * NX], m.rx[j * NX + NX - 1]), swell.wide.max(m.rx[j * NX], m.rx[j * NX + NX - 1]), z, 45.0) {
+            first = std.num.min(first, j)
+            last = j
+        }
+    }
+    // One more row each side, which the slopes at the edge need.
+    m.first = (if first > 0 { first - 1 } else { first }).to_u32()
+    m.last = std.num.min(last + 2, NZ).to_u32()
+}
+
+/// Moves the mesh to the current sea surface and projects it.
+pub fn build(mut m: Mesh, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, time: f32, cam: swell.camera.Camera, cols: f32, rows: f32) {
+    let first = m.first.to_u64()
+    let last = m.last.to_u64()
+    for j in first..last {
+        let r = swell.waves.row(sea, row_z(j))
+        let open = r.z > swell.breaking.FAR || r.z < 0.0
+        let i: u64 = 0
+        while i < NX {
+            let at = j * NX + i
+            let x = std.simd.f32x4.load_slice(m.rx, at)
+            let height: [f32; 4] = [1.0; 4]
+            let roller: [f32; 4] = [0.0; 4]
+            let rise: [f32; 4] = [0.0; 4]
+            if !open {
+                for k in 0u64..4 {
+                    let b = swell.breaking.sample_at(surf, tick, m.column[at + k], m.label[at + k])
+                    height[k] = b.height
+                    roller[k] = b.roller
+                    rise[k] = heap(b.roller, m.rx[at + k], r.z, time)
+                }
+            }
+            let p = swell.waves.surface4(sea, r, x, std.simd.f32x4.load_slice(m.delay, at), std.simd.f32x4.load_slice(m.focus, at) * std.simd.f32x4.from_array(height))
+            p.y = p.y + std.simd.f32x4.from_array(rise)
+            let q = swell.camera.project4(cam, p.x, p.y, p.z)
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(roller), mut m.roller, at)
+            std.simd.f32x4.store_slice(p.x, mut m.x, at)
+            std.simd.f32x4.store_slice(p.y, mut m.y, at)
+            std.simd.f32x4.store_slice(p.z, mut m.z, at)
+            std.simd.f32x4.store_slice(q.u * std.simd.f32x4.splat(cols), mut m.sx, at)
+            std.simd.f32x4.store_slice(q.v * std.simd.f32x4.splat(rows), mut m.sy, at)
+            std.simd.f32x4.store_slice(q.inv, mut m.inv, at)
+            i += 4
+        }
+    }
+    normals(mut m, first * NX, NX, last - first)
+}
+
+/// The roller is a churning heap of water riding on the crest.
+@inline
+fn heap(roller: f32, x: f32, z: f32, time: f32) -> f32 {
+    if roller <= 0.03 { return 0.0 }
+    let lump = swell.noise.value(x * 0.22, z * 0.16 + time * 1.1) + 0.5 * swell.noise.value(x * 0.6, z * 0.4 + time * 2.0)
+    roller * lump * (0.9 + 0.010 * swell.wide.min(z, 320.0))
+}
+
+fn normals(mut m: Mesh, base: u64, across: u64, deep: u64) {
+    let tiny = std.simd.f32x4.splat(0.000001)
+    for j in 0u64..deep {
+        let j0 = if j == 0 { 0u64 } else { j - 1 }
+        let j1 = std.num.min(j + 1, deep - 1)
+        // Four at a time between the edges, then the edges and whatever is left over.
+        let i: u64 = 1
+        while i + 4 < across {
+            let at = base + j * across + i
+            let n = base + j0 * across + i
+            let f = base + j1 * across + i
+            let ax = std.simd.f32x4.load_slice(m.x, at + 1) - std.simd.f32x4.load_slice(m.x, at - 1)
+            let ay = std.simd.f32x4.load_slice(m.y, at + 1) - std.simd.f32x4.load_slice(m.y, at - 1)
+            let az = std.simd.f32x4.load_slice(m.z, at + 1) - std.simd.f32x4.load_slice(m.z, at - 1)
+            let bx = std.simd.f32x4.load_slice(m.x, f) - std.simd.f32x4.load_slice(m.x, n)
+            let by = std.simd.f32x4.load_slice(m.y, f) - std.simd.f32x4.load_slice(m.y, n)
+            let bz = std.simd.f32x4.load_slice(m.z, f) - std.simd.f32x4.load_slice(m.z, n)
+            let cx = by * az - bz * ay
+            let cy = bz * ax - bx * az
+            let cz = bx * ay - by * ax
+            let len = std.simd.f32x4.sqrt(cx * cx + cy * cy + cz * cz) + tiny
+            std.simd.f32x4.store_slice(cx / len, mut m.nx, at)
+            std.simd.f32x4.store_slice(cz / len, mut m.nz, at)
+            i += 4
+        }
+        let rest = i
+        for e in rest - 1..across {
+            let i = if e < rest { 0u64 } else { e }
+            let i0 = if i == 0 { 0u64 } else { i - 1 }
+            let i1 = std.num.min(i + 1, across - 1)
+            let at = base + j * across + i
+            let l = base + j * across + i0
+            let r = base + j * across + i1
+            let n = base + j0 * across + i
+            let f = base + j1 * across + i
+            let ax = m.x[r] - m.x[l]
+            let ay = m.y[r] - m.y[l]
+            let az = m.z[r] - m.z[l]
+            let bx = m.x[f] - m.x[n]
+            let by = m.y[f] - m.y[n]
+            let bz = m.z[f] - m.z[n]
+            // b cross a points up for a right-handed (x, y, -z) patch.
+            let cx = by * az - bz * ay
+            let cy = bz * ax - bx * az
+            let cz = bx * ay - by * ax
+            let len = std.f32.sqrt(cx * cx + cy * cy + cz * cz) + 0.000001
+            m.nx[at] = cx / len
+            m.nz[at] = cz / len
+        }
+    }
+}
+
+/// Replaces the sea around each curling crest with a patch shaped by the rig.
+pub fn curl(mut m: Mesh, mut l: swell.rig.Line, g: swell.rig.Rig, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, time: f32, cam: swell.camera.Camera, cols: f32, rows: f32) {
+    m.patches = 0u32
+    for i in 0u64..VERTS { m.hidden[i] = 0u32 }
+    let now = tick.to_f64() / swell.breaking.TICKS_PER_SLOT.to_f64()
+    let first = swell.rig.number(sea, now)
+    for d in 0u32..8u32 {
+        if m.patches.to_u64() == PATCHES { break }
+        if swell.rig.active(g, first + d) { patch(mut m, mut l, g, sea, surf, tick, time, cam, cols, rows, first + d) }
+    }
+}
+
+fn patch(mut m: Mesh, mut l: swell.rig.Line, g: swell.rig.Rig, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, time: f32, cam: swell.camera.Camera, cols: f32, rows: f32, n: u32) {
+    // Shore seen anywhere between the beach break and the outer limit of curling.
+    let lo = swell.wide.min(swell.camera.across(cam, 40.0, -1.0, 90.0), swell.camera.across(cam, 520.0, -1.0, 90.0))
+    let hi = swell.wide.max(swell.camera.across(cam, 40.0, 1.0, 90.0), swell.camera.across(cam, 520.0, 1.0, 90.0))
+    let q0 = swell.rig.at(lo).q
+    let q1 = std.num.min(swell.rig.at(hi).q + 2, 512u64)
+    swell.rig.trace_line(mut l, g, sea, surf, tick, n, q0, q1)
+    for j in 0u64..NZ {
+        let z = row_z(j)
+        if z > 640.0 { break }
+        for i in 0u64..NX {
+            let at = j * NX + i
+            let a = swell.rig.at(m.rx[at])
+            let c = swell.rig.read(l.z, a)
+            // The 8 m overlap hides the change of mesh.
+            if z > c - swell.rig.read(l.fore, a) + 8.0 && z < c + swell.rig.read(l.aft, a) - 8.0 { m.hidden[at] = 1u32 }
+        }
+    }
+    // The curl carries water tens of metres shoreward, which is sideways to a turned camera.
+    let margin = 16.0 + 45.0 * std.f32.abs(cam.sin_yaw)
+    let base = VERTS + m.patches.to_u64() * PATCH
+    for i in 0u64..PATCH_X {
+        let side = 2.0 * i.to_f32() / (PATCH_X - 1).to_f32() - 1.0
+        // The view line through this column crosses the crest near here.
+        let z = swell.rig.read(l.z, swell.rig.at(swell.camera.across(cam, 260.0, side, margin)))
+        for _ in 0u32..4u32 { z = 0.5 * (z + swell.rig.read(l.z, swell.rig.at(swell.camera.across(cam, z, side, margin)))) }
+        let guess = swell.rig.at(swell.camera.across(cam, z, side, margin))
+        let fore = swell.rig.read(l.fore, guess)
+        let aft = swell.rig.read(l.aft, guess)
+        for p in 0u64..swell.rig.POINTS {
+            let at = base + p * PATCH_X + i
+            let rest = g.rest[p]
+            let reach = if rest > 0.0 { rest * fore } else { rest * aft }
+            let x = swell.camera.across(cam, z - reach, side, margin)
+            let a = swell.rig.at(x)
+            let rz = swell.rig.read(l.z, a) - (if rest > 0.0 { rest * swell.rig.read(l.fore, a) } else { rest * swell.rig.read(l.aft, a) })
+            // Only the lip is ragged.
+            let ragged = if g.lip[p] == 0.0 { 0.0 } else { swell.noise.value(x * 0.16, n.to_f32() * 7.3 + time * 0.3) + 0.6 * swell.noise.value(x * 0.5, n.to_f32() * 3.1 + time * 0.8) - 0.8 }
+            let s = swell.rig.pose(g, p, swell.rig.read(l.stage, a), swell.rig.read(l.grip, a), ragged)
+            let bed = swell.bathymetry.bed(x, rz)
+            let label = swell.breaking.label_with(sea, x, rz, bed.delay)
+            let b = swell.breaking.sample(surf, tick, x, label)
+            let w = swell.waves.surface(sea, swell.waves.row(sea, rz), x, bed.delay, bed.focus * b.height)
+            let rise = swell.rig.read(l.rise, a)
+            w.x += (x + swell.rig.read(l.px, a) - w.x) * s.hold
+            w.y += (swell.rig.read(l.py, a) + (s.up - 1.0) * rise - w.y) * s.hold
+            w.z += (swell.rig.read(l.pz, a) - s.ahead * rise - w.z) * s.hold
+            let roller = swell.wide.clamp(swell.wide.max(b.roller, s.white), 0.0, 1.0)
+            w.y += heap(swell.wide.max(b.roller, s.white * swell.wide.smoothstep(3.7, 4.6, swell.rig.read(l.stage, a))), x, rz, time)
+            let v = swell.camera.project(cam, w.x, w.y, w.z)
+            m.rx[at] = x
+            m.rz[at] = rz
+            m.x[at] = w.x
+            m.y[at] = w.y
+            m.z[at] = w.z
+            m.label[at] = label
+            m.roller[at] = roller
+            m.cave[at] = s.cave
+            m.sx[at] = v.u * cols
+            m.sy[at] = v.v * rows
+            m.inv[at] = v.inv
+        }
+    }
+    normals(mut m, base, PATCH_X, swell.rig.POINTS)
+    m.patches += 1u32
+}
+
+pub fn draw(mut f: Frame, m: Mesh, cols: u64, rows: u64) {
+    for i in 0u64..cols * rows { f.inv[i] = 0.0 }
+    for j in m.first.to_u64()..m.last.to_u64() - 1 {
+        let live: u32 = 0
+        for i in 0u64..NX - 1 {
+            let a = j * NX + i
+            if i % 4 == 0 { live = covers(m, a, NX, cols.to_f32(), rows.to_f32()) }
+            if ((live >> (i % 4).to_u32()) & 1u32) == 0u32 { continue }
+            if (m.hidden[a] & m.hidden[a + 1] & m.hidden[a + NX] & m.hidden[a + NX + 1]) != 0u32 { continue }
+            triangle(mut f, m, a, a + 1, a + NX, cols, rows)
+            triangle(mut f, m, a + 1, a + NX + 1, a + NX, cols, rows)
+        }
+    }
+    for k in 0u64..m.patches.to_u64() {
+        for j in 0u64..swell.rig.POINTS - 1 {
+            let live: u32 = 0
+            for i in 0u64..PATCH_X - 1 {
+                let a = VERTS + k * PATCH + j * PATCH_X + i
+                if i % 4 == 0 { live = covers(m, a, PATCH_X, cols.to_f32(), rows.to_f32()) }
+                if ((live >> (i % 4).to_u32()) & 1u32) == 0u32 { continue }
+                triangle(mut f, m, a, a + 1, a + PATCH_X, cols, rows)
+                triangle(mut f, m, a + 1, a + PATCH_X + 1, a + PATCH_X, cols, rows)
+            }
+        }
+    }
+}
+
+/// Which of the four mesh squares from `a` have a cell centre within their bounds, as bits.
+/// Most squares are smaller than a cell and fall between centres.
+@inline
+fn covers(m: Mesh, a: u64, across: u64, cols: f32, rows: f32) -> u32 {
+    span(m.sx, a, across, cols) & span(m.sy, a, across, rows)
+}
+
+@inline
+fn span(s: [f32], a: u64, across: u64, size: f32) -> u32 {
+    // The last square in the mesh has no right-hand neighbour to load; it is never drawn.
+    let end = std.num.min(a + across + 1, s.len() - 4)
+    let p = std.simd.f32x4.load_slice(s, a)
+    let q = std.simd.f32x4.load_slice(s, a + 1)
+    let r = std.simd.f32x4.load_slice(s, a + across)
+    let t = std.simd.f32x4.load_slice(s, end)
+    let half = std.simd.f32x4.splat(0.5)
+    let zero = std.simd.f32x4.splat(0.0)
+    let lo = std.simd.f32x4.min(std.simd.f32x4.min(p, q), std.simd.f32x4.min(r, t)) - half
+    let hi = std.simd.f32x4.max(std.simd.f32x4.max(p, q), std.simd.f32x4.max(r, t)) + half
+    let from_ = std.simd.f32x4.max(zero - swell.wide.floor(zero - lo), zero)
+    let to = std.simd.f32x4.min(swell.wide.floor(hi), std.simd.f32x4.splat(size))
+    std.simd.boolx4.bitmask(from_ < to)
+}
+
+@inline
+fn low(a: f32, b: f32, c: f32) -> f32 { swell.wide.min(a, swell.wide.min(b, c)) }
+@inline
+fn high(a: f32, b: f32, c: f32) -> f32 { swell.wide.max(a, swell.wide.max(b, c)) }
+
+@inline
+fn triangle(mut f: Frame, m: Mesh, a: u64, b: u64, c: u64, cols: u64, rows: u64) {
+    let ax = m.sx[a]
+    let ay = m.sy[a]
+    let bx = m.sx[b]
+    let by = m.sy[b]
+    let cx = m.sx[c]
+    let cy = m.sy[c]
+    // Faces turned away are back slopes, always hidden by their own crest. A curl's hollow still
+    // shows its wet side, so it faces the camera like any other water.
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area > -0.0000001 { return }
+    // Cell centres sit at +0.5; float-to-integer conversion saturates negatives to zero.
+    let x0 = std.f32.ceil(low(ax, bx, cx) - 0.5).to_u32().to_u64()
+    let y0 = std.f32.ceil(low(ay, by, cy) - 0.5).to_u32().to_u64()
+    let x1 = std.num.min(std.f32.floor(high(ax, bx, cx) + 0.5).to_u32().to_u64(), cols)
+    let y1 = std.num.min(std.f32.floor(high(ay, by, cy) + 0.5).to_u32().to_u64(), rows)
+    if x0 >= x1 || y0 >= y1 { return }
+    let k = 1.0 / area
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5
+            let wb = ((px - ax) * (cy - ay) - (py - ay) * (cx - ax)) * k
+            let wc = ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) * k
+            let wa = 1.0 - wb - wc
+            // Slightly generous, so rounding cannot drop a cell on a shared edge.
+            if wa < -0.0005 || wb < -0.0005 || wc < -0.0005 { continue }
+            let inv = wa * m.inv[a] + wb * m.inv[b] + wc * m.inv[c]
+            let at = y * cols + x
+            if inv <= f.inv[at] { continue }
+            let pa = wa * m.inv[a] / inv
+            let pb = wb * m.inv[b] / inv
+            let pc = wc * m.inv[c] / inv
+            f.inv[at] = inv
+            f.rx[at] = pa * m.rx[a] + pb * m.rx[b] + pc * m.rx[c]
+            f.rz[at] = pa * m.rz[a] + pb * m.rz[b] + pc * m.rz[c]
+            f.nx[at] = pa * m.nx[a] + pb * m.nx[b] + pc * m.nx[c]
+            f.nz[at] = pa * m.nz[a] + pb * m.nz[b] + pc * m.nz[c]
+            f.cave[at] = pa * m.cave[a] + pb * m.cave[b] + pc * m.cave[c]
+            f.roller[at] = pa * m.roller[a] + pb * m.roller[b] + pc * m.roller[c]
+        }
+    }
+}
+
+/// Low sun over the beach, to the left when looking straight out to sea.
+const SUN_X: f32 = -0.80
+const SUN_Y: f32 = 0.42
+const SUN_Z: f32 = -0.43
+
+/// Adds spray to the picture as soft discs, hidden where a nearer surface covers them.
+pub fn scatter(mut f: Frame, s: swell.spray.Spray, cam: swell.camera.Camera, cols: u64, rows: u64) {
+    for i in 0u64..cols * rows { f.mist[i] = 0.0 }
+    let w = cols.to_f32()
+    let h = rows.to_f32()
+    let wide = cam.tan_x * (1.0 + 15.0 / w)
+    // Each droplet also appears on the mirrored stretches of coast; see swell.bathymetry.fold.
+    for n in 0u64..swell.spray.COUNT * 5 {
+        let image = n / swell.spray.COUNT
+        let i = n % swell.spray.COUNT
+        let life = s.life[i]
+        if life <= 0.0 { continue }
+        let shift = (image.to_f32() - 2.0) * swell.bathymetry.SHORE_WIDTH
+        let middle = 2.0 * swell.bathymetry.SHORE_X0 + swell.bathymetry.SHORE_WIDTH
+        let x = if image % 2 == 0 { s.x[i] + shift } else { middle - s.x[i] + shift }
+        // Well off to the side, even at the largest size drawn.
+        let right = (x - cam.x) * cam.cos_yaw - (s.z[i] - cam.z) * cam.sin_yaw
+        let ahead = (x - cam.x) * cam.sin_yaw + (s.z[i] - cam.z) * cam.cos_yaw
+        let depth = swell.wide.max(ahead * cam.cos_pitch + (s.y[i] - cam.y) * cam.sin_pitch, 1.0)
+        if std.f32.abs(right) > depth * wide { continue }
+        let q = swell.camera.project(cam, x, s.y[i], s.z[i])
+        // Behind the camera, or close enough to fill the picture.
+        if q.inv > 0.1 { continue }
+        let cx = q.u * w
+        let cy = q.v * h
+        let size = 0.55 + 0.60 * (swell.spray.LIFE - life)
+        let rx = swell.wide.clamp(size * q.inv * w * 0.5 / cam.tan_x, 0.8, 7.0)
+        let ry = swell.wide.clamp(size * q.inv * h * 0.5 / cam.tan_y, 0.8, 7.0)
+        if cx + rx < 0.0 || cy + ry < 0.0 || cx - rx > w || cy - ry > h { continue }
+        let weight = 2.2 * swell.wide.min(life, 1.0) / (rx * ry + 1.0)
+        let x0 = (cx - rx).to_u32().to_u64()
+        let y0 = (cy - ry).to_u32().to_u64()
+        let x1 = std.num.min((cx + rx + 1.0).to_u32().to_u64(), cols)
+        let y1 = std.num.min((cy + ry + 1.0).to_u32().to_u64(), rows)
+        for y in y0..y1 {
+            let dy = (y.to_f32() + 0.5 - cy) / ry
+            for x in x0..x1 {
+                let dx = (x.to_f32() + 0.5 - cx) / rx
+                let fall = 1.0 - dx * dx - dy * dy
+                let at = y * cols + x
+                if fall > 0.0 && q.inv * 1.004 > f.inv[at] { f.mist[at] += weight * fall }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn wide(a: f32) -> simd<f32, 4> { std.simd.f32x4.splat(a) }
+
+/// Lights four neighbouring cells. `u`, `v` are picture coordinates in 0..1.
+@inline
+pub fn shade(f: Frame, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64, u: simd<f32, 4>, v: f32, time: f32, wind: f32) -> Shade4 {
+    let d = swell.camera.ray4(cam, u, v)
+    // The beach is the plane y = -slope * z, met at view depth t.
+    let slope = swell.bathymetry.BEACH_SLOPE
+    let t = wide(cam.y + slope * cam.z) / std.simd.f32x4.max(wide(0.0) - d.y - wide(slope) * d.z, wide(0.00001))
+    let bz = wide(cam.z) + t * d.z
+    let inv = std.simd.f32x4.load_slice(f.inv, at)
+    let beach = std.simd.boolx4.bitmask(inv * t < wide(1.0)) & std.simd.boolx4.bitmask(bz < wide(14.0))
+    let sky = std.simd.boolx4.bitmask(inv <= wide(0.0))
+    let s = Shade4 { light: [0.42; 4], foam: [0.0; 4], palette: [0u8; 4] }
+    if (beach | sky) != 15u32 {
+        let len = std.simd.f32x4.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+        s = water(f, foam, at, d.x / len, d.y / len, d.z / len, time, wind)
+    }
+    if (beach | sky) != 0u32 {
+        let x = std.simd.f32x4.to_array(wide(cam.x) + t * d.x)
+        let z = std.simd.f32x4.to_array(bz)
+        for k in 0u64..4 {
+            let bit = 1u32 << k.to_u32()
+            if (beach & bit) != 0u32 {
+                let q = sand(cam, x[k], z[k])
+                s.light[k] = q.light
+                s.foam[k] = q.foam
+                s.palette[k] = q.palette
+            } else if (sky & bit) != 0u32 {
+                s.light[k] = 0.42
+                s.foam[k] = 0.0
+                s.palette[k] = 0u8
+            }
+        }
+    }
+    for k in 0u64..4 {
+        let q = veil(Shade { light: s.light[k], foam: s.foam[k], palette: s.palette[k] }, f.mist[at + k])
+        s.light[k] = q.light
+        s.foam[k] = q.foam
+    }
+    s
+}
+
+/// Spray in front of whatever is behind it.
+@inline
+fn veil(s: Shade, mist: f32) -> Shade {
+    if mist < 0.01 { return s }
+    let cover = mist / (mist + 0.8)
+    Shade { light: s.light + (0.86 - s.light) * cover, foam: swell.wide.max(s.foam, cover), palette: s.palette }
+}
+
+fn sand(cam: swell.camera.Camera, x: f32, z: f32) -> Shade {
+    if figure(cam, x, z) { return Shade { light: 0.05, foam: 0.0, palette: 3u8 } }
+    if shadow(x, z) { return Shade { light: 0.17, foam: 0.0, palette: 3u8 } }
+    let grain = swell.noise.value(x * 2.3, z * 1.1) - 0.5
+    let drift = swell.noise.value(x * 0.11, z * 0.35) - 0.5
+    let wet = swell.wide.smoothstep(-16.0, -4.0, z)
+    Shade { light: 0.37 + 0.12 * grain + 0.10 * drift - 0.16 * wet, foam: 0.0, palette: 3u8 }
+}
+
+@inline
+fn water(f: Frame, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>, time: f32, wind: f32) -> Shade4 {
+    let x = std.simd.f32x4.load_slice(f.rx, at)
+    let z = std.simd.f32x4.load_slice(f.rz, at)
+    let half = wide(0.5)
+    let one = wide(1.0)
+    // Wind chop too short for the mesh, as a slope perturbation in water coordinates.
+    let c1 = swell.noise.value4(x * wide(0.80) + wide(time * 0.5), z * wide(0.34) + wide(time * 0.8)) - half
+    let c2 = swell.noise.value4(x * wide(0.30) - wide(time * 0.2), z * wide(0.13) + wide(time * 0.35)) - half
+    let c3 = swell.noise.value4(x * wide(1.9), z * wide(0.8) + wide(time * 1.3)) - half
+    // Far chop is finer than a cell, so fade it instead of letting it sparkle.
+    let chop = wide(wind) * (one - wide(0.7) * swell.wide.smoothstep4(350.0, 1100.0, z))
+    let nx = std.simd.f32x4.load_slice(f.nx, at) + chop * (wide(0.16) * c1 + wide(0.12) * c3)
+    let nz = std.simd.f32x4.load_slice(f.nz, at) + chop * (wide(0.22) * c1 + wide(0.20) * c2 + wide(0.14) * c3)
+    let ny = std.simd.f32x4.sqrt(std.simd.f32x4.max(one - nx * nx - nz * nz, wide(0.02)))
+    let facing = swell.wide.unit4(wide(0.0) - (nx * vx + ny * vy + nz * vz))
+    let g = one - facing
+    let g2 = g * g
+    let fresnel = wide(0.02) + wide(0.98) * g2 * g2 * g
+    // Reflected sky: bright at the horizon, deeper overhead.
+    let ry = vy + wide(2.0) * facing * ny
+    let sky = wide(0.66) - wide(0.60) * swell.wide.unit4(ry)
+    let sun = std.simd.f32x4.max(nx * wide(SUN_X) + ny * wide(SUN_Y) + nz * wide(SUN_Z), wide(0.0))
+    let body = wide(0.022) + wide(0.085) * sun
+    let light = fresnel * sky + (one - fresnel) * body
+    let roller = std.simd.f32x4.load_slice(f.roller, at)
+    let settled: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 { settled[k] = swell.foam.density(field, f.rx[at + k], f.rz[at + k]) }
+    let dense = std.simd.f32x4.max(std.simd.f32x4.from_array(settled), roller)
+    let foam = wide(0.0)
+    let foamy = dense >= wide(0.03)
+    if std.simd.boolx4.bitmask(foamy) != 0u32 {
+        // Foam pattern: broad veins, fine web, grain, and the churn of whitewater. It sits on the
+        // water, bends slowly, and is stretched along z, so it runs up the wave faces.
+        let bend = swell.noise.value4(x * wide(0.10), z * wide(0.045) + wide(time * 0.03)) * wide(4.0)
+        let broad = swell.noise.value4(x * wide(0.30) + bend * half, z * wide(0.050))
+        let fine = swell.noise.value4(x * wide(0.85) - bend * wide(0.4), z * wide(0.20) + bend * wide(0.3) + wide(time * 0.04))
+        let grain = swell.noise.value4(x * wide(2.4) + wide(7.0), z * wide(0.9) - wide(time * 0.1))
+        let churn = swell.noise.value4(x * wide(0.70), z * wide(0.45) + wide(time * 2.0)) * wide(0.65) + grain * wide(0.35)
+        let cover = std.simd.f32x4.max(lace(broad, fine, grain, dense), swell.wide.smoothstep4(0.25, 0.6, roller))
+        foam = std.simd.f32x4.select(foamy, cover, foam)
+        let white = wide(0.30) + wide(0.14) * swell.wide.smoothstep4(0.2, 0.9, dense) + wide(0.16) * roller + wide(0.40) * sun + (wide(0.25) + wide(0.6) * roller) * (churn - half)
+        light = std.simd.f32x4.select(foamy, light + (white - light) * cover, light)
+    }
+    light = light * (one - wide(0.92) * swell.wide.unit4(std.simd.f32x4.load_slice(f.cave, at)))
+    Shade4 { light: std.simd.f32x4.to_array(light), foam: std.simd.f32x4.to_array(foam), palette: [1u8; 4] }
+}
+
+/// Coverage for a foam density: solid when fresh, then a web, then thin faint veins as it decays.
+@inline(always)
+fn lace(broad: simd<f32, 4>, fine: simd<f32, 4>, grain: simd<f32, 4>, dense: simd<f32, 4>) -> simd<f32, 4> {
+    let half = wide(0.5)
+    let one = wide(1.0)
+    let ridge = wide(0.62) * (one - wide(2.4) * swell.wide.abs4(broad - half)) + wide(0.38) * (one - wide(2.4) * swell.wide.abs4(fine - half)) + wide(0.34) * (grain - half)
+    let cover = swell.wide.smoothstep4(0.0, 0.42, ridge - wide(1.02) + wide(1.35) * dense)
+    cover * (wide(0.42) + wide(0.58) * swell.wide.smoothstep4(0.1, 0.7, dense))
+}
+
+/// Someone walking on the sand, for scale: 1.8 m tall.
+const FIGURE_X: f32 = -21.0
+const FIGURE_Z: f32 = -46.0
+
+/// (x, z) is where the camera ray meets the beach. The figure is an upright card facing the camera;
+/// rays through it land on the sand behind its feet.
+fn figure(cam: swell.camera.Camera, x: f32, z: f32) -> bool {
+    let fx = FIGURE_X - cam.x
+    let fz = FIGURE_Z - cam.z
+    let far2 = fx * fx + fz * fz
+    // How far the ray runs past the card, as a multiple of the card's distance.
+    let past = ((x - cam.x) * fx + (z - cam.z) * fz) / far2
+    if past < 1.0 { return false }
+    let dx = ((x - cam.x) * fz - (z - cam.z) * fx) / (past * std.f32.sqrt(far2))
+    if std.f32.abs(dx) > 0.7 { return false }
+    let slope = swell.bathymetry.BEACH_SLOPE
+    let h = cam.y - (cam.y + slope * z) / past + slope * FIGURE_Z
+    if h > 1.85 { return false }
+    if h > 1.55 { return std.f32.abs(dx) < 0.16 }
+    if h > 0.85 { return std.f32.abs(dx) < 0.30 }
+    // Legs, mid-stride.
+    let stride = 0.08 + 0.26 * (0.85 - h)
+    std.f32.abs(std.f32.abs(dx) - stride) < 0.13
+}
+
+/// The low sun is on the left, so the shadow falls to the right.
+fn shadow(x: f32, z: f32) -> bool {
+    let along = x - FIGURE_X
+    along > 0.2 && along < 4.2 && std.f32.abs(z - FIGURE_Z - 0.4) < 0.85
+}

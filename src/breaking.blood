@@ -1,0 +1,216 @@
+/// Wave breaking and energy loss, tracked per crest.
+///
+/// Values live on a ring indexed by travel-time label: (time + time to reach shore), so a slot
+/// moves shoreward exactly with the wave it belongs to. Nothing is advected, nothing smears.
+namespace swell.breaking
+
+/// Alongshore columns over X0..-X0, and ring slots of a quarter second.
+pub const NX: u64 = 80
+pub const NK: u64 = 512
+pub const LEN: u64 = 40960
+pub const X0: f32 = -160.0
+pub const DX: f32 = 4.0
+pub const TICKS_PER_SLOT: u32 = 15
+pub const SLOTS_PER_SECOND: f32 = 4.0
+/// Labels beyond this are open water, where nothing breaks.
+pub const LAST: u64 = 500
+/// Offshore limit of the surf model, metres.
+pub const FAR: f32 = 700.0
+/// Height fraction a broken wave settles at, on top of the depth limit in swell.waves.
+pub const KEPT: f32 = 0.66
+/// Each column is updated every STRIDE ticks.
+pub const STRIDE: u32 = 4
+
+@repr(C)
+pub struct Surf {
+    /// Height kept after breaking, 1 for an unbroken wave. Energy is its square.
+    height: [f32; 40960]
+    /// Whitewater roller strength, 0..1.
+    roller: [f32; 40960]
+    /// Inverse travel-time table: offshore distance for each whole label.
+    reach: [f32; 512]
+    /// Fixed seabed lookups by whole label and column: offshore distance, arrival delay, focusing.
+    place: [f32; 40960]
+    late: [f32; 40960]
+    focus: [f32; 40960]
+}
+
+/// Travel-time label of a rest position, in slots ahead of the shore at time zero.
+pub fn label(sea: swell.waves.Sea, x: f32, z: f32) -> f32 { label_with(sea, x, z, swell.bathymetry.delay(x, z)) }
+
+/// `label` where the arrival delay is already known.
+@inline
+pub fn label_with(sea: swell.waves.Sea, x: f32, z: f32, delay: f32) -> f32 {
+    let s = swell.waves.slot(z)
+    let seconds = (sea.kx[0] * x + swell.waves.sample(sea.path, 0, s)) / sea.omega[0] + delay
+    swell.wide.clamp(seconds * SLOTS_PER_SECOND, 0.0, (LAST - 1).to_f32())
+}
+
+pub fn reset(mut b: Surf, sea: swell.waves.Sea) {
+    for i in 0u64..LEN {
+        b.height[i] = 1.0
+        b.roller[i] = 0.0
+    }
+    let i: u64 = 0
+    for k in 0u64..NK {
+        let want = k.to_f32() / SLOTS_PER_SECOND * sea.omega[0]
+        while i + 2 < swell.waves.TABLE && sea.path[(i + 1) * 8] < want { i += 1 }
+        let step = swell.wide.max(sea.path[(i + 1) * 8] - sea.path[i * 8], 0.0001)
+        let t = swell.wide.clamp((want - sea.path[i * 8]) / step, 0.0, 1.0)
+        b.reach[k] = swell.waves.TABLE_Z0 + (i.to_f32() + t) * swell.waves.TABLE_STEP
+    }
+    for k in 0u64..NK {
+        for c in 0u64..NX {
+            let x = X0 + c.to_f32() * DX
+            let z = find(b, x, k.to_f32() - sea.kx[0] * x / sea.omega[0] * SLOTS_PER_SECOND)
+            b.place[k * NX + c] = z
+            b.late[k * NX + c] = swell.bathymetry.delay(x, z)
+            b.focus[k * NX + c] = swell.bathymetry.focus(x, z)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct State { height: f32, roller: f32 }
+
+/// Ring position of a label at a tick: whole slot and remainder.
+@inline(always)
+fn ring(tick: u32, label: f32) -> (u64, f32) {
+    let f = label + (tick % TICKS_PER_SLOT).to_f32() / TICKS_PER_SLOT.to_f32()
+    let whole = f.to_u32()
+    ((((tick / TICKS_PER_SLOT) + whole) % 512u32).to_u64(), f - whole.to_f32())
+}
+
+@inline
+pub fn sample(b: Surf, tick: u32, x: f32, label: f32) -> State {
+    sample_at(b, tick, column(x), label)
+}
+
+/// Column position of an alongshore distance.
+@inline
+pub fn column(x: f32) -> f32 { swell.wide.clamp((swell.bathymetry.fold(x) - X0) / DX, 0.0, 78.99) }
+
+/// `sample` where the column position is already known.
+@inline(always)
+pub fn sample_at(b: Surf, tick: u32, f: f32, label: f32) -> State {
+    let (k0, t) = ring(tick, label)
+    let k1 = (k0 + 1) % NK
+    let i = f.to_u32().to_u64()
+    let u = f - i.to_f32()
+    let a = k0 * NX + i
+    let c = k1 * NX + i
+    State {
+        height: mix4(b.height[a], b.height[a + 1], b.height[c], b.height[c + 1], u, t),
+        roller: mix4(b.roller[a], b.roller[a + 1], b.roller[c], b.roller[c + 1], u, t),
+    }
+}
+
+@inline(always)
+pub fn mix4(a: f32, b: f32, c: f32, d: f32, u: f32, t: f32) -> f32 {
+    let p = a + (b - a) * u
+    let q = c + (d - c) * u
+    p + (q - p) * t
+}
+
+/// Advances a quarter of the columns. `sea` must already be at `tick`.
+pub fn advance(mut b: Surf, mut rig: swell.rig.Rig, mut spray: swell.spray.Spray, sea: swell.waves.Sea, tick: u32, wind: f32) {
+    if tick % TICKS_PER_SLOT == 0u32 {
+        // A fresh, unbroken slot enters offshore.
+        let row = ((tick / TICKS_PER_SLOT + LAST.to_u32()) % 512u32).to_u64() * NX
+        for i in 0u64..NX {
+            b.height[row + i] = 1.0
+            b.roller[row + i] = 0.0
+        }
+    }
+    let dt = STRIDE.to_f32() / 60.0
+    let part = (tick % TICKS_PER_SLOT).to_f32() / TICKS_PER_SLOT.to_f32()
+    let base = tick / TICKS_PER_SLOT
+    let first = swell.rig.centre(sea, 0u32)
+    let period = swell.rig.period(sea)
+    let i = (tick % STRIDE).to_u64()
+    while i < NX {
+        let x = X0 + i.to_f32() * DX
+        let peak = swell.rig.Peak { n: 0u32, slot: 0.0, y: -99.0, z: 0.0, ratio: 0.0, onset: 0.0, c: swell.waves.Crest { x: x, y: 0.0, z: 0.0, k: 1.0, ratio: 0.0 } }
+        let before: f32 = 0.0
+        let left: f32 = 0.0
+        let fresh = false
+        for m in 1u64..LAST - 1 {
+            let here = m * NX + i
+            let z = b.place[here] + (b.place[here - NX] - b.place[here]) * part
+            if z < 0.0 { continue }
+            if z > FAR { break }
+            let slot = base + m.to_u32()
+            let at = (slot % 512u32).to_u64() * NX + i
+            let up = ((slot + 1u32) % 512u32).to_u64() * NX + i
+            let gain = b.focus[here] * b.height[at]
+            let c = swell.waves.crest(sea, x, z, b.late[here] + (b.late[here - NX] - b.late[here]) * part, gain)
+            let ragged = swell.noise.value(x / 13.0, slot.to_f32() / 9.0) - 0.5
+            let r = b.roller[at]
+            // A crest breaks when its water nears the wave's own speed, or when it is too tall for
+            // the depth. Once broken it keeps breaking at a lower threshold.
+            let hold = 0.16 * ragged + 0.12 * r
+            let steep = swell.wide.smoothstep(0.60, 0.80, c.ratio + hold)
+            let h = swell.wide.max(swell.bathymetry.depth(z), 0.4)
+            // Steep swell over deep water stands taller for its depth before it gives way.
+            let stand = 0.26 * swell.wide.smoothstep(12.0, 25.0, h)
+            let tall = swell.wide.smoothstep(0.24, 0.38, c.y / h + hold - stand)
+            let force = swell.wide.max(steep, tall)
+            // Remember the top of each crest, placed between slots by a parabola.
+            let n = swell.rig.number_from(slot.to_f64(), first, period)
+            if fresh {
+                let bend = left - 2.0 * peak.y + c.y
+                if n == peak.n && bend < -0.0001 { peak.slot += (swell.wide.clamp(0.5 * (left - c.y) / bend, -0.5, 0.5)).to_f64() }
+                fresh = false
+            }
+            if n != peak.n {
+                if peak.y > 0.0 { swell.rig.follow(mut rig, mut spray, sea, i, peak, wind, dt) }
+                peak.n = n
+                peak.y = -99.0
+                peak.onset = 0.0
+            }
+            peak.onset = swell.wide.max(peak.onset, force)
+            if c.y > peak.y {
+                peak.slot = slot.to_f64()
+                peak.y = c.y
+                peak.z = z
+                peak.ratio = c.ratio
+                peak.c = c
+                left = before
+                fresh = true
+            }
+            before = c.y
+            let stage = swell.rig.stage_of(rig, n, i)
+            let onset = swell.wide.max(force * swell.rig.landed(stage, c.y, z), swell.rig.churn(rig, sea, n, i, slot.to_f64(), stage))
+            // Before it breaks, wind tears a little water off a steepening lip.
+            let feather = wind * swell.wide.smoothstep(0.30, 0.55, c.ratio + 0.5 * ragged) * swell.wide.smoothstep(4.0, 9.0, c.y)
+            // Whitewater tumbles down the front, which is the next slot shoreward.
+            let fall = swell.wide.max(b.roller[up] - r, 0.0) * 1.1
+            r += dt * (2.4 * swell.wide.max(onset, 0.035 * feather) * (1.0 - r) + fall - r / 3.2)
+            r = swell.wide.clamp(r, 0.0, 1.0)
+            b.roller[at] = r
+            // Height decays towards KEPT while breaking, and never grows back.
+            b.height[at] -= dt * 0.16 * r * swell.wide.max(b.height[at] - KEPT, 0.0)
+            let torn = swell.wide.max(onset, 0.55 * feather)
+            if torn > 0.15 && c.y > 0.4 {
+                swell.spray.emit(mut spray, torn, c, sea.omega[0], wind, DX)
+            }
+        }
+        if peak.y > 0.0 { swell.rig.follow(mut rig, mut spray, sea, i, peak, wind, dt) }
+        i += STRIDE.to_u64()
+    }
+}
+
+/// Offshore distance with a given label, refined for the local arrival delay.
+@inline
+pub fn find(b: Surf, x: f32, want: f32) -> f32 {
+    let z = reach(b, want)
+    z = reach(b, want - swell.bathymetry.delay(x, z) * SLOTS_PER_SECOND)
+    reach(b, want - swell.bathymetry.delay(x, z) * SLOTS_PER_SECOND)
+}
+
+@inline
+fn reach(b: Surf, want: f32) -> f32 {
+    let f = swell.wide.clamp(want, 0.0, 510.0)
+    let i = f.to_u32().to_u64()
+    b.reach[i] + (b.reach[i + 1] - b.reach[i]) * (f - i.to_f32())
+}

@@ -1,0 +1,118 @@
+/// Long-lens camera that orbits a fixed point in the surf.
+namespace swell.camera
+
+/// Orbit centre, metres offshore: just inside the outer break.
+pub const PIVOT_Z: f32 = 240.0
+/// Orbit limit either way, radians (50 degrees). Beyond it the camera would stand in the surf.
+pub const MAX_YAW: f32 = 0.8726646
+
+@repr(C)
+@derive(Copy)
+pub struct Camera {
+    x: f32
+    y: f32
+    z: f32
+    sin_yaw: f32
+    cos_yaw: f32
+    sin_pitch: f32
+    cos_pitch: f32
+    /// Tangents of the half angles.
+    tan_x: f32
+    tan_y: f32
+}
+
+/// `pitch`, `fov` (vertical) and `yaw` in radians; `aspect` is picture width over height.
+/// `back` is the distance behind the waterline at yaw 0, where the camera looks straight out to sea.
+pub fn new(height: f32, back: f32, pitch: f32, fov: f32, aspect: f32, yaw: f32) -> Camera {
+    let (s, c) = std.f32.sin_cos(pitch)
+    let (sy, cy) = std.f32.sin_cos(swell.wide.clamp(yaw, 0.0 - MAX_YAW, MAX_YAW))
+    let ty = std.f32.tan(fov * 0.5)
+    let radius = PIVOT_Z + back
+    Camera {
+        x: 0.0 - radius * sy, y: height, z: PIVOT_Z - radius * cy,
+        sin_yaw: sy, cos_yaw: cy, sin_pitch: s, cos_pitch: c, tan_x: ty * aspect, tan_y: ty,
+    }
+}
+
+/// Alongshore position seen at offshore distance z, for a picture position `side` from -1 (left
+/// edge) to 1 (right edge). `margin` widens the span by that many metres at the edges.
+pub fn across(c: Camera, z: f32, side: f32, margin: f32) -> f32 {
+    let s = side * c.tan_x * 1.04
+    let turn = (c.sin_yaw + s * c.cos_yaw) / swell.wide.max(c.cos_yaw - s * c.sin_yaw, 0.1)
+    c.x + (z - c.z) * turn + side * margin / (c.cos_yaw * c.cos_yaw)
+}
+
+@derive(Copy)
+pub struct Ray4 { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+
+/// World directions through four points in one picture row, scaled to unit view depth.
+@inline(always)
+pub fn ray4(c: Camera, u: simd<f32, 4>, v: f32) -> Ray4 {
+    let right = (std.simd.f32x4.splat(2.0) * u - std.simd.f32x4.splat(1.0)) * std.simd.f32x4.splat(c.tan_x)
+    let up = (1.0 - 2.0 * v) * c.tan_y
+    let ahead = c.cos_pitch - up * c.sin_pitch
+    Ray4 {
+        x: right * std.simd.f32x4.splat(c.cos_yaw) + std.simd.f32x4.splat(ahead * c.sin_yaw),
+        y: std.simd.f32x4.splat(c.sin_pitch + up * c.cos_pitch),
+        z: std.simd.f32x4.splat(ahead * c.cos_yaw) - right * std.simd.f32x4.splat(c.sin_yaw),
+    }
+}
+
+@derive(Copy)
+pub struct Projected { u: f32, v: f32, inv: f32 }
+
+/// Whether anything within `reach` metres of a row of sea can show between the picture's top and
+/// bottom edges, for water between 35 m below and 50 m above still level.
+pub fn sees(c: Camera, x0: f32, x1: f32, z: f32, reach: f32) -> bool {
+    let above = true
+    let below = true
+    for i in 0u32..8u32 {
+        let dx = (if i % 2u32 == 0u32 { x0 - reach } else { x1 + reach }) - c.x
+        let dz = (if i / 2u32 % 2u32 == 0u32 { z - reach } else { z + reach }) - c.z
+        let dy = (if i < 4u32 { -35.0 } else { 50.0 }) - c.y
+        let ahead = dx * c.sin_yaw + dz * c.cos_yaw
+        let depth = ahead * c.cos_pitch + dy * c.sin_pitch
+        if depth < 5.0 { return true }
+        let up = (dy * c.cos_pitch - ahead * c.sin_pitch) / (depth * c.tan_y)
+        if up < 1.01 { above = false }
+        if up > -1.01 { below = false }
+    }
+    !above && !below
+}
+
+/// World to picture: u and v in 0..1 from the top left, plus inverse view depth.
+@inline
+pub fn project(c: Camera, x: f32, y: f32, z: f32) -> Projected {
+    let dx = x - c.x
+    let dy = y - c.y
+    let dz = z - c.z
+    let right = dx * c.cos_yaw - dz * c.sin_yaw
+    let ahead = dx * c.sin_yaw + dz * c.cos_yaw
+    let depth = swell.wide.max(ahead * c.cos_pitch + dy * c.sin_pitch, 1.0)
+    let up = dy * c.cos_pitch - ahead * c.sin_pitch
+    let inv = 1.0 / depth
+    Projected { u: 0.5 + 0.5 * right * inv / c.tan_x, v: 0.5 - 0.5 * up * inv / c.tan_y, inv: inv }
+}
+
+@derive(Copy)
+pub struct Projected4 { u: simd<f32, 4>, v: simd<f32, 4>, inv: simd<f32, 4> }
+
+/// `project` for four points.
+@inline
+pub fn project4(c: Camera, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>) -> Projected4 {
+    let dx = x - std.simd.f32x4.splat(c.x)
+    let dy = y - std.simd.f32x4.splat(c.y)
+    let dz = z - std.simd.f32x4.splat(c.z)
+    let sin_yaw = std.simd.f32x4.splat(c.sin_yaw)
+    let cos_yaw = std.simd.f32x4.splat(c.cos_yaw)
+    let sin_pitch = std.simd.f32x4.splat(c.sin_pitch)
+    let cos_pitch = std.simd.f32x4.splat(c.cos_pitch)
+    let one = std.simd.f32x4.splat(1.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let right = dx * cos_yaw - dz * sin_yaw
+    let ahead = dx * sin_yaw + dz * cos_yaw
+    let depth = std.simd.f32x4.max(ahead * cos_pitch + dy * sin_pitch, one)
+    let up = dy * cos_pitch - ahead * sin_pitch
+    let inv = one / depth
+    Projected4 { u: half + half * right * inv / std.simd.f32x4.splat(c.tan_x), v: half - half * up * inv / std.simd.f32x4.splat(c.tan_y), inv: inv }
+}

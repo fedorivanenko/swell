@@ -1,0 +1,7 @@
+Package {
+    name: "swell"
+    version: "0.1.0"
+    src: "src"
+    toolchain: "0.0.22"
+    ffi: Ffi { symbols: ["swell_*"] }
+}
