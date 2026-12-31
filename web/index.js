@@ -12,7 +12,8 @@ function show(angle) {
   loop.setAttribute('src', `angle-${angle}.tape`);
 }
 const say = ({ detail }) => { note.hidden = false; note.textContent = detail; };
-loop.addEventListener('error', say);
+// Said below the picture, so not on it as well.
+loop.addEventListener('error', (event) => { event.preventDefault(); say(event); });
 if (query.has('stats')) loop.addEventListener('stats', say);
 
 for (const b of buttons) b.addEventListener('click', () => {

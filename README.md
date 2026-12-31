@@ -41,7 +41,8 @@ folder, then:
     <swell-loop src="/swell/angle-4.tape"></swell-loop>
 
 It is as wide as its container and always 16:9. It starts while the file is still arriving, stops when
-scrolled out of view, and shows only its first picture to people who prefer reduced motion. The
+scrolled out of view, and shows its first picture and a Play button to people who prefer reduced
+motion. If it cannot play it says why; to say it yourself, cancel its `error` event. The
 characters are white on black; to let a dark page show through, use
 `swell-loop { background: transparent; }`.
 

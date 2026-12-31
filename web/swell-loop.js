@@ -1,6 +1,7 @@
 // <swell-loop src="angle-4.tape"></swell-loop>
 // Plays a recorded loop, as wide as its container and always 16:9. It starts while the file is still
-// arriving, stops when scrolled out of view, and stays on its first picture for reduced motion.
+// arriving, stops when scrolled out of view, and for reduced motion waits on its
+// first picture for Play to be pressed. What goes wrong is shown in place, unless the page cancels 'error'.
 import { createRenderer } from './renderer.js';
 import { fitCells, loadEngine } from './engine.js';
 
@@ -12,7 +13,7 @@ let shared;
 
 class SwellLoop extends HTMLElement {
   static observedAttributes = ['src'];
-  #canvas; #draw; #grid; #engine; #ramp; #tape = 0;
+  #canvas; #button; #note; #played = false; #draw; #grid; #engine; #ramp; #tape = 0;
   #data = 0; #room = 0; #size = 0; #whole = false; #cols = 0; #rows = 0;
   #load; #seen = false; #ticking = 0; #owed = 0; #last = 0;
   #stats = { frames: 0, cost: 0, since: 0 };
@@ -23,18 +24,31 @@ class SwellLoop extends HTMLElement {
     super();
     const root = this.attachShadow({ mode: 'open' });
     root.innerHTML = `<style>
-      :host { display: block; aspect-ratio: 16 / 9; overflow: hidden; background: #000; }
+      :host { display: block; position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #000; }
       :host([hidden]) { display: none; }
       canvas { display: block; width: 100%; height: 100%; }
-    </style><canvas></canvas>`;
+      button, p { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); box-sizing: border-box; margin: 0;
+        padding: 0.7em 1.4em; border-radius: 0.4em; background: #000c; color: #fff; font: 16px/1.4 ui-monospace, Menlo, Consolas, monospace; }
+      button { border: 1px solid #fff; cursor: pointer; }
+      button:hover, button:focus-visible { background: #fff; color: #000; }
+      p { width: max-content; max-width: 90%; text-align: center; overflow-wrap: anywhere; }
+      [hidden] { display: none; }
+    </style><canvas role="img"></canvas><button type="button" hidden>Play</button><p role="alert" hidden></p>`;
     this.#canvas = root.querySelector('canvas');
+    this.#button = root.querySelector('button');
+    this.#note = root.querySelector('p');
+    this.#button.addEventListener('click', () => {
+      this.#played = true;
+      // For reduced motion the download stopped at the first picture.
+      if (this.#whole) this.#run(); else { this.#button.hidden = true; this.#open(); }
+    });
     this.#canvas.addEventListener('webglcontextlost', (event) => event.preventDefault());
     this.#canvas.addEventListener('webglcontextrestored', () => { this.#draw = null; this.#paint(); });
   }
 
   connectedCallback() {
-    if (!this.hasAttribute('role')) this.setAttribute('role', 'img');
-    if (!this.hasAttribute('aria-label')) this.setAttribute('aria-label', 'Large ocean waves breaking off a beach, drawn in text characters');
+    // On the canvas, not the element: an image would hide the button from screen readers.
+    this.#canvas.setAttribute('aria-label', this.getAttribute('aria-label') ?? 'Large ocean waves breaking off a beach, drawn in text characters');
     this.#resize.observe(this);
     this.#sight.observe(this);
     this.#open();
@@ -59,10 +73,13 @@ class SwellLoop extends HTMLElement {
     const load = this.#load = new AbortController(), { signal } = load;
     const src = this.getAttribute('src');
     if (!src) return;
+    this.#note.hidden = true;
+    // An embedded loop's address is the whole file, far too long for a message.
+    const name = src.startsWith('data:') ? 'The loop' : src;
     try {
       const [{ engine, allocate, ramp }, response] = await Promise.all([shared ??= loadEngine(), fetch(src, { signal })]);
       if (signal.aborted) return;
-      if (!response.ok) throw new Error(`${src} could not be loaded (${response.status}).`);
+      if (!response.ok) throw new Error(`${name} could not be loaded (${response.status}).`);
       this.#engine = engine;
       this.#ramp = ramp;
       this.#tape ||= allocate(engine.swell_tape_size());
@@ -74,14 +91,14 @@ class SwellLoop extends HTMLElement {
         if (signal.aborted) return;
         if (done) this.#whole = true; else this.#store(value, allocate);
         if (!this.#cols && (this.#whole || this.#size > AHEAD)) {
-          if (engine.swell_tape_open(this.#tape, this.#data, this.#size)) throw new Error(`${src} is not a loop.`);
+          if (engine.swell_tape_open(this.#tape, this.#data, this.#size)) throw new Error(`${name} is not a loop.`);
           [this.#cols, this.#rows] = new Uint16Array(engine.memory.buffer, this.#data, 2);
           engine.swell_tape_play(this.#tape, this.#data, this.#size);
           this.#owed = 0;
           this.#fit();
           this.#run();
           // The first picture is all that reduced motion needs.
-          if (still.matches) { await reader.cancel(); return; }
+          if (still.matches && !this.#played) { await reader.cancel(); return; }
         }
         if (done) return;
       }
@@ -89,7 +106,11 @@ class SwellLoop extends HTMLElement {
       if (signal.aborted) return;
       shared = this.#engine && shared;
       console.error(error);
-      this.dispatchEvent(new CustomEvent('error', { detail: error.message }));
+      this.#cols = 0;
+      this.#run();
+      if (!this.dispatchEvent(new CustomEvent('error', { detail: error.message, cancelable: true }))) return;
+      this.#note.textContent = `The waves could not be shown. ${error.message}`;
+      this.#note.hidden = false;
     }
   }
 
@@ -125,7 +146,9 @@ class SwellLoop extends HTMLElement {
 
   // Runs the clock only while there is something to show.
   #run() {
-    const go = this.#seen && this.#cols > 0 && !still.matches;
+    const wait = still.matches && !this.#played;
+    this.#button.hidden = !(wait && this.#cols > 0);
+    const go = this.#seen && this.#cols > 0 && !wait;
     if (go && !this.#ticking) {
       this.#last = this.#stats.since = performance.now();
       this.#stats.frames = this.#stats.cost = 0;

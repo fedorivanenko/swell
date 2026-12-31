@@ -20,7 +20,7 @@ void main() {
 
 export function createRenderer(canvas, ramp) {
   const gl = canvas.getContext('webgl2', { antialias: false });
-  if (!gl) throw new Error('This page needs WebGL2.');
+  if (!gl) throw new Error('This page needs WebGL2. Turn on hardware acceleration in the browser settings, or try another browser.');
   const program = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
     const shader = gl.createShader(type);
