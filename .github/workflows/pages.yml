@@ -20,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: mkdir _site && cd web && cp index.html og.png style.css live.js controls.js engine.js renderer.js swell.wasm ../_site/
+      # Browsers keep each file for ten minutes. A version in every address stops them mixing two releases.
+      - run: perl -pi -e 's/(["\x27])((?:\.\/)?[a-z-]+\.(?:js|css|wasm))\1/$1$2?v=$ENV{GITHUB_SHA}$1/g' _site/*.html _site/*.js
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
