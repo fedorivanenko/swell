@@ -140,6 +140,30 @@ const jobs = {
     }
     return `five loops join and repeat (${notes.join(', ')})`;
   },
+  // Every layer changes the picture, none of them the sea, and normal amounts restore it exactly.
+  async layers() {
+    const s = await open(), { e, w } = s, rad = Math.PI / 180;
+    // The usual view of the page, with sand and the walker in it, while a lip is in the air.
+    e.swell_view(w, 200, 100, 16 / 9, 40, 250, 4.6 * rad + 0.0086 - Math.atan(34 / 175), 9.2 * rad, 0);
+    e.swell_step(w, 2880);
+    assert.ok(s.stats().curls > 5, 'must be checked while a lip is in the air');
+    const normal = picture(s), sea = s.stats();
+    let layers = 0;
+    for (; e.swell_layer(w, layers, 1) === 0; layers++) {
+      for (const amount of [0, 2]) {
+        e.swell_layer(w, layers, amount);
+        // The walker and the curling lip are only on or off.
+        if (amount === 0 || (layers !== 9 && layers !== 11)) assert.notEqual(picture(s), normal, `layer ${layers} at ${amount} does nothing`);
+      }
+      e.swell_layer(w, layers, 1);
+      assert.equal(picture(s), normal, `layer ${layers} does not come back`);
+    }
+    assert.equal(layers, 13);
+    for (let i = 0; i < layers; i++) e.swell_layer(w, i, 0);
+    e.swell_render(w);
+    assert.deepEqual(s.stats(), sea, 'layers must not touch the sea');
+    return `${layers} layers switch and restore`;
+  },
   // Consecutive frames differ a little, not a lot.
   async motion() {
     const s = await open();

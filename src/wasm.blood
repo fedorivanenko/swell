@@ -9,6 +9,7 @@ pub struct World {
     cols: u32
     rows: u32
     wind: f32
+    look: swell.look.Look
     cam: swell.camera.Camera
     sea: swell.waves.Sea
     surf: swell.breaking.Surf
@@ -67,6 +68,11 @@ pub fn tune(mut w: World, wind: f32, foam: f32) {
     w.foam.gain = swell.wide.clamp(foam, 0.0, 2.0)
 }
 
+/// Sets how strongly a layer of the picture is drawn: 0 off, 1 normal, 2 the most. The numbers are in
+/// `swell.look`. Kept by `swell_sea`. Returns 0, or 1 if there is no such layer.
+@export("swell_layer")
+pub fn layer(mut w: World, layer: u32, amount: f32) -> u32 { swell.look.set(mut w.look, layer, amount) }
+
 /// Advances the simulation by a fixed 1/60 s, `n` times.
 @export("swell_step")
 pub fn step(mut w: World, n: u32) {
@@ -122,7 +128,7 @@ pub fn render(mut w: World) {
     let rows = w.rows.to_u64()
     let time = (w.tick % 216000u32).to_f32() / TICKS_PER_SECOND.to_f32()
     swell.raster.build(mut w.mesh, w.sea, w.surf, w.tick, time, w.cam, cols.to_f32(), rows.to_f32())
-    swell.raster.curl(mut w.mesh, mut w.line, w.rig, w.sea, w.surf, w.tick, time, w.cam, cols.to_f32(), rows.to_f32())
+    swell.raster.curl(mut w.mesh, w.look, mut w.line, w.rig, w.sea, w.surf, w.tick, time, w.cam, cols.to_f32(), rows.to_f32())
     swell.raster.draw(mut w.frame, w.mesh, cols, rows)
     swell.raster.scatter(mut w.frame, w.spray, w.cam, cols, rows)
     for y in 0u64..rows {
@@ -132,10 +138,10 @@ pub fn render(mut w: World) {
             let at = y * cols + x
             let left = x.to_f32() + 0.5
             let u = std.simd.f32x4.from_array([left, left + 1.0, left + 2.0, left + 3.0]) / std.simd.f32x4.splat(cols.to_f32())
-            let s = swell.raster.shade(w.frame, w.foam, w.cam, at, u, v, time, w.wind)
+            let s = swell.raster.shade(w.frame, w.look, w.foam, w.cam, at, u, v, time, w.wind)
             for k in 0u64..std.num.min(cols - x, 4u64) {
                 let o = (at + k) * 4
-                let tone = swell.glyphs.tone(s.light[k])
+                let tone = swell.glyphs.tone(swell.look.contrast(w.look, s.light[k]))
                 w.cells[o] = swell.glyphs.pick(tone)
                 w.cells[o + 1] = swell.glyphs.unit(tone)
                 w.cells[o + 2] = swell.glyphs.unit(s.foam[k])

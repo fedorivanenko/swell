@@ -5,15 +5,41 @@
 <title>Swell</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
-<swell-loop></swell-loop>
+<style>
+  canvas { cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+  details { position: fixed; right: 12px; bottom: 12px; width: 270px; max-height: calc(100% - 24px); overflow-y: auto; box-sizing: border-box; }
+  details[open] { background: #000000e6; border: 1px solid #444; border-radius: 6px; }
+  summary { padding: 8px 12px; cursor: pointer; text-align: right; list-style: none; opacity: .7; }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover, summary:focus-visible, details[open] summary { opacity: 1; }
+  form { display: grid; grid-template-columns: auto 1fr; gap: 10px 12px; align-items: center; padding: 4px 12px 14px; }
+  input[type=range] { width: 100%; margin: 0; accent-color: #ccc; }
+  input[type=checkbox] { justify-self: start; margin: 0; accent-color: #ccc; }
+  button { grid-column: 1 / -1; padding: 6px; color: inherit; font: inherit; background: #1a1a1a; border: 1px solid #444; border-radius: 4px; cursor: pointer; }
+  #layers { display: contents; }
+  #layers-title { grid-column: 1 / -1; padding: 8px 0 0; color: #999; }
+  .switch { display: flex; gap: 8px; align-items: center; }
+  input:disabled { opacity: .3; }
+</style>
+<canvas id="sea" role="img" aria-label="Large ocean waves breaking off a beach, drawn in text characters"></canvas>
 <p id="note" hidden></p>
-<nav>
-  <button type="button" data-angle="1" aria-pressed="false">Angle 1</button>
-  <button type="button" data-angle="2" aria-pressed="false">Angle 2</button>
-  <button type="button" data-angle="3" aria-pressed="false">Angle 3</button>
-  <button type="button" data-angle="4" aria-pressed="false">Angle 4</button>
-  <button type="button" data-angle="5" aria-pressed="false">Angle 5</button>
-  <a href="live.html">Live</a>
-</nav>
-<script type="module" src="index.js"></script>
+<details>
+  <summary>Controls</summary>
+  <form id="controls">
+    <label for="swell">Swell</label><input id="swell" type="range" min="0.3" max="1.6" step="0.05">
+    <label for="wind">Wind</label><input id="wind" type="range" min="0" max="2" step="0.05">
+    <label for="foam">Foam</label><input id="foam" type="range" min="0" max="2" step="0.05">
+    <label for="orbit">Orbit</label><input id="orbit" type="range" min="-50" max="50" step="1">
+    <label for="height">Height</label><input id="height" type="range" min="24" max="70" step="0.1">
+    <label for="fov">View</label><input id="fov" type="range" min="6" max="13" step="0.1">
+    <label for="speed">Speed</label><input id="speed" type="range" min="0" max="2" step="0.05">
+    <label for="detail">Detail</label><input id="detail" type="range" min="80" max="400" step="20">
+    <label for="fill">Fill window</label><input id="fill" type="checkbox">
+    <label for="half">30 fps</label><input id="half" type="checkbox">
+    <div id="layers" role="group" aria-labelledby="layers-title"><span id="layers-title">Layers</span></div>
+    <button type="reset">Reset</button>
+  </form>
+</details>
+<script type="module" src="live.js"></script>
 </html>

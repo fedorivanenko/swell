@@ -1,0 +1,38 @@
+/// How strongly each layer of the picture is drawn. Changes only the drawing, never the sea.
+namespace swell.look
+
+pub const COUNT: u64 = 13
+pub const RIPPLES: u64 = 0
+pub const SKY: u64 = 1
+pub const SUN: u64 = 2
+pub const FOAM: u64 = 3
+pub const LACE: u64 = 4
+pub const WHITEWATER: u64 = 5
+pub const CHURN: u64 = 6
+pub const SPRAY: u64 = 7
+pub const HOLLOW: u64 = 8
+pub const CURL: u64 = 9
+pub const SAND: u64 = 10
+pub const FIGURE: u64 = 11
+pub const CONTRAST: u64 = 12
+
+@repr(C)
+pub struct Look {
+    /// Amounts less 1, so a zeroed World draws every layer as normal.
+    change: [f32; 13]
+}
+
+/// 0 is off, 1 normal, 2 the most.
+@inline
+pub fn amount(l: Look, layer: u64) -> f32 { 1.0 + l.change[layer] }
+
+/// Returns 0, or 1 if there is no such layer.
+pub fn set(mut l: Look, layer: u32, amount: f32) -> u32 {
+    if layer.to_u64() >= COUNT { return 1u32 }
+    l.change[layer.to_u64()] = swell.wide.clamp(amount, 0.0, 2.0) - 1.0
+    0u32
+}
+
+/// Spreads light about the middle of the tonal range.
+@inline
+pub fn contrast(l: Look, light: f32) -> f32 { light + (light - 0.475) * l.change[CONTRAST] }

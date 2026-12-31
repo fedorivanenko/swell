@@ -1,6 +1,6 @@
 // The live sea: steps the Blood module at a fixed rate and draws its cells.
 import { createRenderer } from './renderer.js';
-import { createSettings } from './controls.js';
+import { createSettings, LAYERS } from './controls.js';
 import { CELL_ASPECT, fitCells, loadEngine } from './engine.js';
 
 const canvas = document.getElementById('sea');
@@ -32,8 +32,12 @@ async function main() {
   const { values, nudge, save, stats } = createSettings((key) => {
     if (key === 'swell') fillSea();
     sea.swell_tune(world, values.wind, values.foam);
+    setLayers();
     stale = true;
   });
+  function setLayers() {
+    for (const [key, , number] of LAYERS) sea.swell_layer(world, number, values[`${key}-on`] ? values[key] ?? 1 : 0);
+  }
   function fillSea() {
     sea.swell_sea(world, values.swell, values.wind, values.foam, values.seed);
     warm = Math.max(Math.round(values.t * 60), 0);
@@ -47,6 +51,7 @@ async function main() {
     stale = false;
   }
   fillSea();
+  setLayers();
   addEventListener('resize', () => { stale = true; });
   // Drag sideways to orbit, up and down to change height.
   canvas.addEventListener('pointerdown', (event) => { if (event.isPrimary && event.button === 0) canvas.setPointerCapture(event.pointerId); });

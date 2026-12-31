@@ -197,9 +197,10 @@ fn normals(mut m: Mesh, base: u64, across: u64, deep: u64) {
 }
 
 /// Replaces the sea around each curling crest with a patch shaped by the rig.
-pub fn curl(mut m: Mesh, mut l: swell.rig.Line, g: swell.rig.Rig, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, time: f32, cam: swell.camera.Camera, cols: f32, rows: f32) {
+pub fn curl(mut m: Mesh, look: swell.look.Look, mut l: swell.rig.Line, g: swell.rig.Rig, sea: swell.waves.Sea, surf: swell.breaking.Surf, tick: u32, time: f32, cam: swell.camera.Camera, cols: f32, rows: f32) {
     m.patches = 0u32
     for i in 0u64..VERTS { m.hidden[i] = 0u32 }
+    if swell.look.amount(look, swell.look.CURL) <= 0.0 { return }
     let now = tick.to_f64() / swell.breaking.TICKS_PER_SLOT.to_f64()
     let first = swell.rig.number(sea, now)
     for d in 0u32..8u32 {
@@ -432,7 +433,7 @@ fn wide(a: f32) -> simd<f32, 4> { std.simd.f32x4.splat(a) }
 
 /// Lights four neighbouring cells. `u`, `v` are picture coordinates in 0..1.
 @inline
-pub fn shade(f: Frame, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64, u: simd<f32, 4>, v: f32, time: f32, wind: f32) -> Shade4 {
+pub fn shade(f: Frame, look: swell.look.Look, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64, u: simd<f32, 4>, v: f32, time: f32, wind: f32) -> Shade4 {
     let d = swell.camera.ray4(cam, u, v)
     // The beach is the plane y = -slope * z, met at view depth t.
     let slope = swell.bathymetry.BEACH_SLOPE
@@ -444,7 +445,7 @@ pub fn shade(f: Frame, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64
     let s = Shade4 { light: [0.42; 4], foam: [0.0; 4], palette: [0u8; 4] }
     if (beach | sky) != 15u32 {
         let len = std.simd.f32x4.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
-        s = water(f, foam, at, d.x / len, d.y / len, d.z / len, time, wind)
+        s = water(f, look, foam, at, d.x / len, d.y / len, d.z / len, time, wind)
     }
     if (beach | sky) != 0u32 {
         let x = std.simd.f32x4.to_array(wide(cam.x) + t * d.x)
@@ -452,7 +453,7 @@ pub fn shade(f: Frame, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64
         for k in 0u64..4 {
             let bit = 1u32 << k.to_u32()
             if (beach & bit) != 0u32 {
-                let q = sand(cam, x[k], z[k])
+                let q = sand(look, cam, x[k], z[k])
                 s.light[k] = q.light
                 s.foam[k] = q.foam
                 s.palette[k] = q.palette
@@ -464,7 +465,7 @@ pub fn shade(f: Frame, foam: swell.foam.Field, cam: swell.camera.Camera, at: u64
         }
     }
     for k in 0u64..4 {
-        let q = veil(Shade { light: s.light[k], foam: s.foam[k], palette: s.palette[k] }, f.mist[at + k])
+        let q = veil(Shade { light: s.light[k], foam: s.foam[k], palette: s.palette[k] }, f.mist[at + k] * swell.look.amount(look, swell.look.SPRAY))
         s.light[k] = q.light
         s.foam[k] = q.foam
     }
@@ -479,17 +480,18 @@ fn veil(s: Shade, mist: f32) -> Shade {
     Shade { light: s.light + (0.86 - s.light) * cover, foam: swell.wide.max(s.foam, cover), palette: s.palette }
 }
 
-fn sand(cam: swell.camera.Camera, x: f32, z: f32) -> Shade {
-    if figure(cam, x, z) { return Shade { light: 0.05, foam: 0.0, palette: 3u8 } }
-    if shadow(x, z) { return Shade { light: 0.17, foam: 0.0, palette: 3u8 } }
+fn sand(look: swell.look.Look, cam: swell.camera.Camera, x: f32, z: f32) -> Shade {
+    let walker = swell.look.amount(look, swell.look.FIGURE) > 0.0
+    if walker && figure(cam, x, z) { return Shade { light: 0.05, foam: 0.0, palette: 3u8 } }
+    if walker && shadow(x, z) { return Shade { light: 0.17, foam: 0.0, palette: 3u8 } }
     let grain = swell.noise.value(x * 2.3, z * 1.1) - 0.5
     let drift = swell.noise.value(x * 0.11, z * 0.35) - 0.5
     let wet = swell.wide.smoothstep(-16.0, -4.0, z)
-    Shade { light: 0.37 + 0.12 * grain + 0.10 * drift - 0.16 * wet, foam: 0.0, palette: 3u8 }
+    Shade { light: 0.37 + (0.12 * grain + 0.10 * drift) * swell.look.amount(look, swell.look.SAND) - 0.16 * wet, foam: 0.0, palette: 3u8 }
 }
 
 @inline
-fn water(f: Frame, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>, time: f32, wind: f32) -> Shade4 {
+fn water(f: Frame, look: swell.look.Look, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>, time: f32, wind: f32) -> Shade4 {
     let x = std.simd.f32x4.load_slice(f.rx, at)
     let z = std.simd.f32x4.load_slice(f.rz, at)
     let half = wide(0.5)
@@ -499,7 +501,7 @@ fn water(f: Frame, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<
     let c2 = swell.noise.value4(x * wide(0.30) - wide(time * 0.2), z * wide(0.13) + wide(time * 0.35)) - half
     let c3 = swell.noise.value4(x * wide(1.9), z * wide(0.8) + wide(time * 1.3)) - half
     // Far chop is finer than a cell, so fade it instead of letting it sparkle.
-    let chop = wide(wind) * (one - wide(0.7) * swell.wide.smoothstep4(350.0, 1100.0, z))
+    let chop = wide(wind * swell.look.amount(look, swell.look.RIPPLES)) * (one - wide(0.7) * swell.wide.smoothstep4(350.0, 1100.0, z))
     let nx = std.simd.f32x4.load_slice(f.nx, at) + chop * (wide(0.16) * c1 + wide(0.12) * c3)
     let nz = std.simd.f32x4.load_slice(f.nz, at) + chop * (wide(0.22) * c1 + wide(0.20) * c2 + wide(0.14) * c3)
     let ny = std.simd.f32x4.sqrt(std.simd.f32x4.max(one - nx * nx - nz * nz, wide(0.02)))
@@ -510,13 +512,13 @@ fn water(f: Frame, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<
     // Reflected sky: bright at the horizon, deeper overhead.
     let ry = vy + wide(2.0) * facing * ny
     let sky = wide(0.66) - wide(0.60) * swell.wide.unit4(ry)
-    let sun = std.simd.f32x4.max(nx * wide(SUN_X) + ny * wide(SUN_Y) + nz * wide(SUN_Z), wide(0.0))
+    let sun = std.simd.f32x4.max(nx * wide(SUN_X) + ny * wide(SUN_Y) + nz * wide(SUN_Z), wide(0.0)) * wide(swell.look.amount(look, swell.look.SUN))
     let body = wide(0.022) + wide(0.085) * sun
-    let light = fresnel * sky + (one - fresnel) * body
-    let roller = std.simd.f32x4.load_slice(f.roller, at)
+    let light = fresnel * sky * wide(swell.look.amount(look, swell.look.SKY)) + (one - fresnel) * body
+    let roller = std.simd.f32x4.min(std.simd.f32x4.load_slice(f.roller, at) * wide(swell.look.amount(look, swell.look.WHITEWATER)), one)
     let settled: [f32; 4] = [0.0; 4]
     for k in 0u64..4 { settled[k] = swell.foam.density(field, f.rx[at + k], f.rz[at + k]) }
-    let dense = std.simd.f32x4.max(std.simd.f32x4.from_array(settled), roller)
+    let dense = std.simd.f32x4.max(std.simd.f32x4.min(std.simd.f32x4.from_array(settled) * wide(swell.look.amount(look, swell.look.FOAM)), one), roller)
     let foam = wide(0.0)
     let foamy = dense >= wide(0.03)
     if std.simd.boolx4.bitmask(foamy) != 0u32 {
@@ -527,12 +529,15 @@ fn water(f: Frame, field: swell.foam.Field, at: u64, vx: simd<f32, 4>, vy: simd<
         let fine = swell.noise.value4(x * wide(0.85) - bend * wide(0.4), z * wide(0.20) + bend * wide(0.3) + wide(time * 0.04))
         let grain = swell.noise.value4(x * wide(2.4) + wide(7.0), z * wide(0.9) - wide(time * 0.1))
         let churn = swell.noise.value4(x * wide(0.70), z * wide(0.45) + wide(time * 2.0)) * wide(0.65) + grain * wide(0.35)
-        let cover = std.simd.f32x4.max(lace(broad, fine, grain, dense), swell.wide.smoothstep4(0.25, 0.6, roller))
+        // Without its pattern foam is an even film; past normal, the pattern is exaggerated.
+        let web = lace(broad, fine, grain, dense)
+        let drawn = swell.wide.unit4(web + (web - dense) * wide(look.change[swell.look.LACE]))
+        let cover = std.simd.f32x4.max(drawn, swell.wide.smoothstep4(0.25, 0.6, roller))
         foam = std.simd.f32x4.select(foamy, cover, foam)
-        let white = wide(0.30) + wide(0.14) * swell.wide.smoothstep4(0.2, 0.9, dense) + wide(0.16) * roller + wide(0.40) * sun + (wide(0.25) + wide(0.6) * roller) * (churn - half)
+        let white = wide(0.30) + wide(0.14) * swell.wide.smoothstep4(0.2, 0.9, dense) + wide(0.16) * roller + wide(0.40) * sun + (wide(0.25) + wide(0.6) * roller) * (churn - half) * wide(swell.look.amount(look, swell.look.CHURN))
         light = std.simd.f32x4.select(foamy, light + (white - light) * cover, light)
     }
-    light = light * (one - wide(0.92) * swell.wide.unit4(std.simd.f32x4.load_slice(f.cave, at)))
+    light = light * (one - wide(0.92) * swell.wide.unit4(std.simd.f32x4.load_slice(f.cave, at) * wide(swell.look.amount(look, swell.look.HOLLOW))))
     Shade4 { light: std.simd.f32x4.to_array(light), foam: std.simd.f32x4.to_array(foam), palette: [1u8; 4] }
 }
 
