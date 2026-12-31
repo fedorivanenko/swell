@@ -24,7 +24,7 @@ Blood 0.0.22 (pinned in `package.blood`), `wasm-ld` (`brew install lld`) and Nod
 The page simulates the sea as you watch, at 60 pictures a second or at 30 to save power. Drag
 sideways to orbit, up to 50 degrees either way, and up or down to change height. The camera cannot go
 so low that the horizon comes into view. Controls has swell, wind, foam, orbit, height, view angle,
-speed and detail (80 to 400 columns).
+speed and detail (80 to 400 columns). Pixels draws plain grey squares in place of characters.
 
 Under Layers, each part of the picture has a switch and most have a strength from 0 to 2: ripples,
 reflection, sunlight, settled foam, foam pattern, whitewater, churn, spray, curl shadow, sand texture

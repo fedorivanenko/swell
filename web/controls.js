@@ -17,7 +17,7 @@ export const LAYERS = [
   ['curl', 'Curling lip', 9, 'The curling shape of a breaking wave', true],
   ['walker', 'Walker', 11, 'The person on the sand, for scale', true],
 ];
-const DEFAULTS = { swell: 1, wind: 1, foam: 1, orbit: 0, height: 40, fov: 9.2, speed: still ? 0 : 1, detail: 200, fill: 0, half: 0, seed: 7, t: 30 };
+const DEFAULTS = { swell: 1, wind: 1, foam: 1, orbit: 0, height: 40, fov: 9.2, speed: still ? 0 : 1, detail: 200, blocks: 0, fill: 0, half: 0, seed: 7, t: 30 };
 for (const [key, , , , only] of LAYERS) {
   if (!only) DEFAULTS[key] = 1;
   DEFAULTS[`${key}-on`] = 1;

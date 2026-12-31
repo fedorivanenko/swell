@@ -8,10 +8,12 @@ precision highp float;
 uniform highp usampler2D cells;
 uniform sampler2D atlas;
 uniform ivec3 size; // cell width, cell height, picture height in pixels
+uniform bool blocks; // plain grey cells in place of characters
 out vec4 color;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.x, float(size.z) - gl_FragCoord.y);
   uvec4 cell = texelFetch(cells, p / size.xy, 0);
+  if (blocks) { color = vec4(float(cell.g) / 255.0); return; }
   ivec2 inside = p % size.xy;
   float ink = texelFetch(atlas, ivec2(int(cell.r) * size.x + inside.x, inside.y), 0).r;
   // White, more or less see-through, so any dark page shows behind: density carries most of the tone, ink strength the rest.
@@ -34,6 +36,7 @@ export function createRenderer(canvas, ramp) {
   gl.uniform1i(gl.getUniformLocation(program, 'cells'), 0);
   gl.uniform1i(gl.getUniformLocation(program, 'atlas'), 1);
   const size = gl.getUniformLocation(program, 'size');
+  const blocks = gl.getUniformLocation(program, 'blocks');
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   for (const unit of [1, 0]) {
     gl.activeTexture(gl.TEXTURE0 + unit);
@@ -71,6 +74,7 @@ export function createRenderer(canvas, ramp) {
   return (cells, grid) => {
     const key = `${grid.cols},${grid.rows},${grid.cw},${grid.ch},${grid.dpr}`;
     if (key !== shown) { prepare(grid); shown = key; }
+    gl.uniform1i(blocks, grid.blocks ? 1 : 0);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, grid.cols, grid.rows, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, cells);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   };

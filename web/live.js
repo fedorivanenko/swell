@@ -44,6 +44,7 @@ async function main() {
   }
   function frameView() {
     grid = layout(sea.swell_max_cells(), values.fill, values.detail);
+    grid.blocks = values.blocks;
     // Tilt so the same strip of sand stays at the bottom for any height and zoom.
     const fov = values.fov * Math.PI / 180;
     const pitch = fov / 2 + 0.0086 - Math.atan((values.height - 6) / 175);
